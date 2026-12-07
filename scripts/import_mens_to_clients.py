@@ -4,12 +4,12 @@ import sys
 sys.path.insert(0, '/root/apps/crm/backend')
 
 os.environ['USE_PG'] = 'true'
-os.environ['DATABASE_URL'] = 'postgresql://personal_os:PASSWORD@127.0.0.1:5432/personal_os'
+os.environ['DATABASE_URL'] = 'postgresql://personal_os:personal_os_pg@127.0.0.1:5432/personal_os'
 
 import psycopg2
 import psycopg2.extras
 
-conn = psycopg2.connect('postgresql://personal_os:PASSWORD@127.0.0.1:5432/personal_os')
+conn = psycopg2.connect('postgresql://personal_os:personal_os_pg@127.0.0.1:5432/personal_os')
 cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
 def q(sql, params=None):

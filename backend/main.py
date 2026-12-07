@@ -34,6 +34,9 @@ from dotenv import load_dotenv
 import uuid
 
 import ads_sync
+import ground
+import dossier
+import llm
 
 from fastapi import FastAPI, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -64,6 +67,9 @@ MONEY_BOT_TOKEN = os.environ.get("MONEY_BOT_TOKEN", "")
 SELFESTEEM_BOT_TOKEN = os.environ.get("SELFESTEEM_BOT_TOKEN", "")
 RPP_BOT_TOKEN = os.environ.get("RPP_BOT_TOKEN", "")
 BURNOUT_BOT_TOKEN = os.environ.get("BURNOUT_BOT_TOKEN", "")
+# Бот мини-аппа AI-команды (личное приглашение Антона)
+AI4PSY_BOT_TOKEN = os.environ.get("AI4PSY_BOT_TOKEN", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
 
 def _test_bot_token(test_type: str) -> str:
@@ -74,10 +80,16 @@ def _test_bot_token(test_type: str) -> str:
         "self_worth": SELFESTEEM_BOT_TOKEN,
         "rpp": RPP_BOT_TOKEN,
         "burnout": BURNOUT_BOT_TOKEN,
+        "aicommand": AI4PSY_BOT_TOKEN or TELEGRAM_BOT_TOKEN,
     }.get(test_type or "") or (MENS_BOT_TOKEN if test_type == "mens" else QUIZ_BOT_TOKEN)
 
 raw = os.environ.get("CHITKOD_TOPIC_ID", "0")
 CHITKOD_TOPIC_ID = int(raw) if raw.strip() else 0
+MENS_SCALE_TOPIC_ID = int(os.environ.get("MENS_SCALE_TOPIC_ID", "1043"))
+RPP_TOPIC_ID = int(os.environ.get("RPP_TOPIC_ID", "1043"))
+
+# Топик "AI для практика — заявки" в чате Ассистент для ассистента
+AI_PRACTICE_TOPIC_ID = int(os.environ.get("AI_PRACTICE_TOPIC_ID", "12009") or 12009)
 # Мост к AI: LiteLLM для tool_calls, Hermes Bridge для простых чатов
 LITELLM_URL = os.environ.get("LITELLM_URL", "http://127.0.0.1:8080/chat/completions")
 MIRA_API_URL = os.environ.get("MIRA_API_URL", "http://127.0.0.1:8081/api/chat")
@@ -88,6 +100,9 @@ NOTION_BASE = "https://api.notion.com/v1"
 
 # ─── Database config ────────────────────────────────────────────────────────────
 USE_PG = os.environ.get("USE_PG", "").lower() in ("true", "1", "yes")
+# Глобальный выключатель автозадач: пока False — CRM НЕ создаёт задачи автоматически
+# (например, «Выдать контент + кодовое слово» при анкете AI-команды). Включить: AUTO_TASKS=1
+AUTO_CLIENT_TASKS_ENABLED = os.environ.get("AUTO_TASKS", "0").lower() in ("true", "1", "yes")
 DB_PATH = Path(__file__).parent / "crm.db"
 
 if USE_PG:
@@ -121,11 +136,18 @@ if USE_PG:
                 self.cur.execute(s, params)
             except Exception:
                 self._conn.rollback()
+                logger.error("DB EXEC FAIL: sql=%r params=%r", s, params)
                 raise
             return self.cur
 
         def close(self):
             self.cur = None  # don't close the pool, reuse connection
+
+        def rollback(self):
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
 
         def commit(self):
             self._conn.commit()
@@ -136,11 +158,17 @@ if USE_PG:
                 return None
             if self.cur.description:
                 row = self.cur.fetchone()
-                return row[0] if row else None
+                if row is None:
+                    return None
+                # RealDictCursor отдаёт dict — id лежит в колонке 'id'
+                if isinstance(row, dict):
+                    return row.get("id")
+                return row[0]
             c = self._conn.cursor()
             try:
                 c.execute("SELECT lastval()")
-                return c.fetchone()[0]
+                r = c.fetchone()
+                return r[0] if r else None
             except Exception:
                 return None
 else:
@@ -159,6 +187,12 @@ else:
 
         def close(self):
             self._conn.close()
+
+        def rollback(self):
+            try:
+                self._conn.rollback()
+            except Exception:
+                pass
 
         def commit(self):
             self._conn.commit()
@@ -281,6 +315,11 @@ def _init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_tg_client ON telegram_messages(client_id)",
             "CREATE INDEX IF NOT EXISTS idx_tg_created ON telegram_messages(created_at)",
             "CREATE TABLE IF NOT EXISTS mira_sessions (id SERIAL PRIMARY KEY, title TEXT DEFAULT 'Новый чат', created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')), updated_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
+            "CREATE TABLE IF NOT EXISTS ai_command_starts (id SERIAL PRIMARY KEY, telegram_id TEXT DEFAULT '', username TEXT DEFAULT '', first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', start_param TEXT DEFAULT '', utm_source TEXT DEFAULT '', utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', client_id INTEGER REFERENCES clients(id), created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
+    "CREATE TABLE IF NOT EXISTS ai_command_clicks (id SERIAL PRIMARY KEY, source TEXT DEFAULT '', medium TEXT DEFAULT '', campaign TEXT DEFAULT '', page TEXT DEFAULT '', ref TEXT DEFAULT '', event TEXT DEFAULT 'click', created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
+    "CREATE TABLE IF NOT EXISTS ai_command_sources (id SERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, label TEXT DEFAULT '', channel TEXT DEFAULT '', utm_source TEXT DEFAULT '', utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', is_active INTEGER DEFAULT 1, created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
+    "CREATE TABLE IF NOT EXISTS ai_command_leads (id SERIAL PRIMARY KEY, client_id INTEGER REFERENCES clients(id), telegram_id TEXT DEFAULT '', first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', username TEXT DEFAULT '', start_param TEXT DEFAULT '', role TEXT DEFAULT '', role_other TEXT DEFAULT '', site TEXT DEFAULT '', session_price TEXT DEFAULT '', records_sessions TEXT DEFAULT '', does_summaries TEXT DEFAULT '', has_assistant TEXT DEFAULT '', ai_experience TEXT DEFAULT '', pain_point TEXT DEFAULT '', utm_source TEXT DEFAULT '', utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', video_sent INTEGER DEFAULT 0, created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_leads_tg ON ai_command_leads(telegram_id)",
             "CREATE TABLE IF NOT EXISTS mira_messages (id SERIAL PRIMARY KEY, session_id INTEGER REFERENCES mira_sessions(id), role TEXT NOT NULL DEFAULT 'user', content TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
             "CREATE INDEX IF NOT EXISTS idx_mira_session ON mira_messages(session_id)",
             "CREATE TABLE IF NOT EXISTS antons_tasks (id SERIAL PRIMARY KEY, kaiten_id INTEGER UNIQUE, title TEXT NOT NULL DEFAULT '', description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'Идеи', order_index INTEGER DEFAULT 0, created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')), updated_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))",
@@ -319,6 +358,9 @@ def _init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_tg_client ON telegram_messages(client_id)",
             "CREATE INDEX IF NOT EXISTS idx_tg_created ON telegram_messages(created_at)",
             "CREATE TABLE IF NOT EXISTS mira_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT DEFAULT 'Новый чат', created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')))",
+            "CREATE TABLE IF NOT EXISTS ai_command_sources (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL, label TEXT DEFAULT '', channel TEXT DEFAULT '', utm_source TEXT DEFAULT '', utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', is_active INTEGER DEFAULT 1, created_at TEXT DEFAULT (datetime('now')))",
+    "CREATE TABLE IF NOT EXISTS ai_command_leads (id INTEGER PRIMARY KEY AUTOINCREMENT, client_id INTEGER REFERENCES clients(id), telegram_id TEXT DEFAULT '', first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', username TEXT DEFAULT '', start_param TEXT DEFAULT '', role TEXT DEFAULT '', role_other TEXT DEFAULT '', site TEXT DEFAULT '', session_price TEXT DEFAULT '', records_sessions TEXT DEFAULT '', does_summaries TEXT DEFAULT '', has_assistant TEXT DEFAULT '', ai_experience TEXT DEFAULT '', pain_point TEXT DEFAULT '', utm_source TEXT DEFAULT '', utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', video_sent INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_leads_tg ON ai_command_leads(telegram_id)",
             "CREATE TABLE IF NOT EXISTS mira_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER REFERENCES mira_sessions(id), role TEXT NOT NULL DEFAULT 'user', content TEXT NOT NULL DEFAULT '', created_at TEXT DEFAULT (datetime('now')))",
             "CREATE INDEX IF NOT EXISTS idx_mira_session ON mira_messages(session_id)",
             "CREATE TABLE IF NOT EXISTS ad_channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL DEFAULT '', category TEXT DEFAULT '', link TEXT DEFAULT '', admin_nick TEXT DEFAULT '', contact TEXT DEFAULT '', price REAL DEFAULT 0, comment TEXT DEFAULT '', status TEXT DEFAULT 'рассматриваю', created_at TEXT DEFAULT (datetime('now')))",
@@ -386,6 +428,15 @@ if USE_PG:
         except Exception:
             _pg_conn and _pg_conn.rollback()
 
+    # Migration: ai_command_clicks.event — разделение «просмотр лендинга» (view) и «клик в бота» (click)
+    try:
+        c = _get_db()
+        c.execute("ALTER TABLE ai_command_clicks ADD COLUMN IF NOT EXISTS event TEXT DEFAULT 'click'")
+        c.commit()
+        c.close()
+    except Exception:
+        _pg_conn and _pg_conn.rollback()
+
     for col in [
         "ADD COLUMN IF NOT EXISTS utm_content TEXT DEFAULT ''",
         "ADD COLUMN IF NOT EXISTS utm_term TEXT DEFAULT ''",
@@ -401,6 +452,8 @@ if USE_PG:
         "ADD COLUMN IF NOT EXISTS state TEXT DEFAULT ''",
         "ADD COLUMN IF NOT EXISTS current_question INTEGER DEFAULT 0",
         "ADD COLUMN IF NOT EXISTS offer_deadline_at TEXT DEFAULT ''",
+        "ADD COLUMN IF NOT EXISTS anxiety_score INTEGER DEFAULT 0",
+        "ADD COLUMN IF NOT EXISTS suppression_score INTEGER DEFAULT 0",
     ]:
         try:
             c = _get_db()
@@ -638,6 +691,101 @@ for stmt in ([
             _pg_conn and _pg_conn.rollback()
         pass
 
+# ─── Migration: единая лента событий (activity) + досье контакта ──────────────
+# Порядок идеи из hegai-crm: единый поток событий по клиенту/сделке — его читают
+# UI (таймлайн), ИИ-агенты (досье) и импорт. «Факт = дословная цитата из activity».
+_activity_sql = [
+    """CREATE TABLE IF NOT EXISTS activity (
+        id SERIAL PRIMARY KEY,
+        client_id INTEGER REFERENCES clients(id) ON DELETE CASCADE,
+        deal_id INTEGER,
+        kind TEXT NOT NULL DEFAULT 'note',
+        title TEXT NOT NULL DEFAULT '',
+        body TEXT DEFAULT '',
+        details TEXT DEFAULT '{}',
+        author TEXT DEFAULT '',
+        dedupe_key TEXT,
+        created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS'))
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_activity_client ON activity(client_id, created_at DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_dedupe ON activity(dedupe_key) WHERE dedupe_key IS NOT NULL",
+    # Досье: последний сгенерированный отчёт по клиенту
+    """CREATE TABLE IF NOT EXISTS client_dossier (
+        client_id INTEGER PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+        summary TEXT DEFAULT '',
+        facts TEXT DEFAULT '[]',
+        dropped_claims INTEGER DEFAULT 0,
+        sources_count INTEGER DEFAULT 0,
+        model TEXT DEFAULT '',
+        generated_at TEXT DEFAULT ''
+    )""",
+    # Идемпотентность агентов: «этот агент это уже обработал»
+    """CREATE TABLE IF NOT EXISTS agent_processed (
+        agent_key TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        version TEXT DEFAULT '1',
+        processed_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')),
+        PRIMARY KEY (agent_key, entity_id, version)
+    )""",
+] if USE_PG else [
+    """CREATE TABLE IF NOT EXISTS activity (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        client_id INTEGER REFERENCES clients(id) ON DELETE CASCADE,
+        deal_id INTEGER,
+        kind TEXT NOT NULL DEFAULT 'note',
+        title TEXT NOT NULL DEFAULT '',
+        body TEXT DEFAULT '',
+        details TEXT DEFAULT '{}',
+        author TEXT DEFAULT '',
+        dedupe_key TEXT,
+        created_at TEXT DEFAULT (datetime('now'))
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_activity_client ON activity(client_id, created_at DESC)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_dedupe ON activity(dedupe_key) WHERE dedupe_key IS NOT NULL",
+    """CREATE TABLE IF NOT EXISTS client_dossier (
+        client_id INTEGER PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+        summary TEXT DEFAULT '',
+        facts TEXT DEFAULT '[]',
+        dropped_claims INTEGER DEFAULT 0,
+        sources_count INTEGER DEFAULT 0,
+        model TEXT DEFAULT '',
+        generated_at TEXT DEFAULT ''
+    )""",
+    """CREATE TABLE IF NOT EXISTS agent_processed (
+        agent_key TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        version TEXT DEFAULT '1',
+        processed_at TEXT DEFAULT (datetime('now')),
+        PRIMARY KEY (agent_key, entity_id, version)
+    )""",
+]
+for stmt in _activity_sql:
+    try:
+        c = _get_db()
+        c.execute(stmt)
+        c.commit()
+        c.close()
+    except Exception:
+        if USE_PG:
+            _pg_conn and _pg_conn.rollback()
+        pass
+
+# Колонки для слияния контактов (tombstone) и нормализованной идентичности
+for _col in [
+    "ADD COLUMN IF NOT EXISTS merged_into_id INTEGER",
+    "ADD COLUMN IF NOT EXISTS extra_telegram_nicks TEXT DEFAULT ''",
+    "ADD COLUMN IF NOT EXISTS extra_phones TEXT DEFAULT ''",
+]:
+    try:
+        c = _get_db()
+        c.execute(f"ALTER TABLE clients {_col}")
+        c.commit()
+        c.close()
+    except Exception:
+        if USE_PG:
+            _pg_conn and _pg_conn.rollback()
+        pass
+
 # Migration: create chain tables (прогрев сообщений)
 _chain_sql = [
     "CREATE TABLE IF NOT EXISTS chain_messages (id SERIAL PRIMARY KEY, test_type TEXT NOT NULL, trigger TEXT NOT NULL, step INTEGER NOT NULL, delay_minutes INTEGER NOT NULL, text_template TEXT NOT NULL, is_active INTEGER DEFAULT 1, variant TEXT DEFAULT 'any')",
@@ -696,6 +844,9 @@ class QuizSubmit(BaseModel):
     test_type: str = "female"
     freedom_score: int = 0
     sexuality_score: int = 0
+    # Мужская шкала: канонические метрики «больше = хуже»
+    anxiety_score: int = 0
+    suppression_score: int = 0
     total_score: int = 0
     score: int = 0
     level: str = ""
@@ -838,6 +989,57 @@ async def _notion_notify_quiz(result: QuizSubmit) -> None:
                 logger.warning("Telegram mens completed notify failed: %s", resp.text)
         return
 
+    # Мужская Шкала Шумкина → свой топик, честные шкалы
+    if result.state in ("legacy", "test"):
+        # Артефакты старых версий мини-аппа — не шумим в топик
+        return
+
+    if result.state == "completed_test" and result.test_type == "rpp":
+        contact = result.telegram_username or result.telegram_id or "—"
+        anx = result.freedom_score or 0
+        text = (
+            f"🧪 <b>«РПП» пройден</b>\n\n"
+            f"👤 Контакт: {e('@' + contact) if contact != '—' and not contact.startswith('ID ') else e(contact)}"
+            + f"\n📊 Результат: {e(result.level or result.diagnosis)}"
+            + f"\n⭐ Баллы: {result.total_score or result.score or 0} из 100"
+            + f"\n🎂 Возраст: {e(str(result.age) if result.age else chr(45))}"
+            + (f"\n🎯 Источник: {e(result.utm_source)}" if result.utm_source else "")
+        )
+        url = f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/sendMessage"
+        async with httpx.AsyncClient(timeout=10) as tg:
+            resp = await tg.post(url, json={
+                "chat_id": ASSISTANT_CHAT_ID, "text": text,
+                "parse_mode": "HTML", "message_thread_id": RPP_TOPIC_ID,
+            })
+            if resp.status_code != 200:
+                logger.warning("Telegram rpp notify failed: %s", resp.text)
+        return
+
+    if result.state == "completed_test" and result.test_type == "male_freedom":
+        contact = result.telegram_username or result.telegram_id or "—"
+        anx = result.anxiety_score or result.freedom_score or 0
+        sup = result.suppression_score or result.sexuality_score or 0
+        logger.info("Mens scale submit: tg_id=%s, age=%s, level=%s, anxiety=%s, suppression=%s, utm=%s",
+                    result.telegram_id, result.age, result.level, anx, sup, result.utm_source)
+        text = (
+            f"🧪 <b>«Шкала Шумкина» (мужская) пройдена</b>\n\n"
+            f"👤 Контакт: {e('@' + contact) if contact != '—' and not contact.startswith('ID ') else e(contact)}"
+            + f"\n📊 Диагноз: {e(result.level or result.diagnosis)}"
+            + f"\n🌀 Тревожность: {anx}/68"
+            + f"\n🔒 Зажатость в сексе: {sup}/49"
+            + f"\n🎂 Возраст: {e(str(result.age) if result.age else chr(45))}"
+            + (f"\n🎯 Источник: {e(result.utm_source)}" if result.utm_source else "")
+        )
+        url = f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/sendMessage"
+        async with httpx.AsyncClient(timeout=10) as tg:
+            resp = await tg.post(url, json={
+                "chat_id": ASSISTANT_CHAT_ID, "text": text,
+                "parse_mode": "HTML", "message_thread_id": MENS_SCALE_TOPIC_ID,
+            })
+            if resp.status_code != 200:
+                logger.warning("Telegram mens-scale notify failed: %s", resp.text)
+        return
+
     # Default notification for female quiz results → topic 2372
     contact_str = ""
     if result.telegram_username:
@@ -858,6 +1060,37 @@ async def _notion_notify_quiz(result: QuizSubmit) -> None:
         resp = await tg.post(url, json={"chat_id": ASSISTANT_CHAT_ID, "text": text, "parse_mode": "HTML", "message_thread_id": 2372})
         if resp.status_code != 200:
             logger.warning("Telegram notify failed: %s", resp.text)
+
+
+# ─── Activity: единая лента событий (порт идеи из hegai-crm) ─────────────────
+def add_activity(client_id=None, deal_id=None, kind="note", title="", body="",
+                 details=None, author="", dedupe_key=None):
+    """Любое значимое изменение клиента/сделки оставляет событие в ленте.
+    Идемпотентно по dedupe_key (уникальный индекс) — повторный вызов не дублирует."""
+    import json as _json
+    try:
+        conn = _get_db()
+        if USE_PG:
+            conn.execute(
+                """INSERT INTO activity (client_id, deal_id, kind, title, body, details, author, dedupe_key)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING""",
+                (client_id, deal_id, kind, title, body, _json.dumps(details or {}, ensure_ascii=False), author, dedupe_key),
+            )
+        else:
+            if dedupe_key:
+                row = conn.execute("SELECT id FROM activity WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
+                if row:
+                    conn.close()
+                    return
+            conn.execute(
+                "INSERT INTO activity (client_id, deal_id, kind, title, body, details, author, dedupe_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (client_id, deal_id, kind, title, body, _json.dumps(details or {}, ensure_ascii=False), author, dedupe_key),
+            )
+        conn.commit()
+        conn.close()
+    except Exception as ex:
+        logger.warning("add_activity failed: %s", ex)
 
 
 # ─── API: Auth ────────────────────────────────────────────────────────────────
@@ -903,6 +1136,7 @@ async def create_note(client_id: int, data: NoteCreate):
     conn.execute("UPDATE clients SET last_contact = datetime('now') WHERE id = ?", (client_id,))
     conn.commit()
     conn.close()
+    add_activity(client_id, kind="note", title="Заметка", body=data.text, author="note")
     return {"ok": True}
 
 
@@ -1505,6 +1739,7 @@ async def create_client_task(client_id: int, data: TaskCreate):
     new_id = conn.lastrowid
     conn.commit()
     conn.close()
+    add_activity(client_id, kind="task", title="Задача создана", body=data.title, author="task")
     return {"ok": True, "id": new_id}
 
 
@@ -1534,6 +1769,11 @@ async def patch_task(task_id: int, data: TaskPatch):
     params.append(task_id)
     conn.execute(f"UPDATE tasks SET {', '.join(updates)} WHERE id = ?", params)
     conn.commit()
+    # Задачу выполнили — событие в ленте контакта
+    if data.status is not None and str(data.status).lower() in ("done", "completed", "готово", "выполнено"):
+        row = conn.execute("SELECT client_id, title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row and row.get("client_id"):
+            add_activity(row["client_id"], kind="task_done", title="Задача выполнена", body=row.get("title") or "")
     conn.close()
     return {"ok": True}
 
@@ -1681,6 +1921,13 @@ async def receive_message(msg: IncomingMessage):
         conn.execute("UPDATE clients SET last_contact = datetime('now'), updated_at = datetime('now') WHERE id = ?", (client_id,))
     conn.commit()
     conn.close()
+    # В ленту событий — только сообщения клиента и наши ответы; системные (account='') пропускаем
+    if msg.text and msg.text.strip() and (msg.account or msg.sender_type):
+        who = {"client": "Клиент", "personal": "Антон", "assistant": "Ассистент"}.get(msg.sender_type, msg.sender_type)
+        add_activity(
+            client_id, kind="telegram", title=f"Сообщение ({who})", body=msg.text,
+            author=msg.account or msg.sender_type,
+        )
     return {"ok": True, "client_id": client_id}
 
 
@@ -1702,6 +1949,7 @@ async def create_client_message(client_id: int, data: ClientMessageCreate):
         conn.execute("INSERT INTO notes (client_id, text) VALUES (?, ?)", (client_id, data.text))
         conn.commit()
         conn.close()
+        add_activity(client_id, kind="note", title="Заметка", body=data.text, author="note")
         return {"ok": True, "type": "note"}
 
     # Сохраняем сообщение с account
@@ -1785,6 +2033,8 @@ async def create_client_message(client_id: int, data: ClientMessageCreate):
                            client_name if row else f"id={client_id}", client_id, nick)
 
     conn.close()
+    who = {"client": "Клиент", "personal": "Антон", "assistant": "Ассистент"}.get(data.sender, data.sender)
+    add_activity(client_id, kind="telegram", title=f"Сообщение ({who})", body=data.text, author=data.sender)
     return {"ok": True, "type": "message"}
 
 
@@ -1886,6 +2136,11 @@ async def list_clients(
         ).fetchall()
     conn.close()
     clients = [_row(r) for r in rows]
+    # Сортировка и дата последней переписки — по фактическим сообщениям (а не по stal'ному полю last_contact)
+    for c in clients:
+        _alc = c.get("actual_last_contact")
+        if _alc:
+            c["last_contact"] = _alc
     # Attach labels and tags to each client
     if clients:
         ids = [c["id"] for c in clients]
@@ -1929,6 +2184,123 @@ async def search_clients(q: str = Query(...), limit: int = Query(10)):
     ).fetchall()
     conn.close()
     return {"clients": [_row(r) for r in rows]}
+
+
+# ─── Дубли контактов (ДО маршрута {client_id}: иначе «duplicates» сматчится как id) ──
+
+@app.get("/api/clients/duplicates")
+async def find_duplicates():
+    """Пары-кандидаты на слияние: совпадение по нику (без @) или телефону."""
+    conn = _get_db()
+    rows = conn.execute(
+        """SELECT c1.id AS a_id, c1.name AS a_name, c1.telegram_nick AS a_nick, c1.phone AS a_phone,
+                  c2.id AS b_id, c2.name AS b_name, c2.telegram_nick AS b_nick, c2.phone AS b_phone,
+                  CASE WHEN LOWER(LTRIM(c1.telegram_nick, '@')) = LOWER(LTRIM(c2.telegram_nick, '@'))
+                       THEN 'telegram' ELSE 'phone' END AS match_by
+           FROM clients c1
+           JOIN clients c2 ON c1.id < c2.id
+           WHERE (c1.merged_into_id IS NULL)
+             AND (c2.merged_into_id IS NULL)
+             AND (c1.archived IS NULL OR c1.archived = 0)
+             AND (c2.archived IS NULL OR c2.archived = 0)
+             AND (
+               (c1.telegram_nick != '' AND c2.telegram_nick != ''
+                AND LOWER(LTRIM(c1.telegram_nick, '@')) = LOWER(LTRIM(c2.telegram_nick, '@')))
+               OR
+               (c1.phone != '' AND c2.phone != '' AND c1.phone = c2.phone)
+             )
+           ORDER BY match_by, c1.id
+           LIMIT 200
+        """,
+    ).fetchall()
+    conn.close()
+    return {"pairs": [_row(r) for r in rows]}
+
+
+class MergeRequest(BaseModel):
+    source_id: int
+    target_id: int
+
+
+@app.post("/api/clients/merge")
+async def merge_clients(data: MergeRequest):
+    """Сливает source в target: история переезжает, лишние ники/телефоны — в extra_*, source — tombstone."""
+    if data.source_id == data.target_id:
+        raise HTTPException(422, "Нельзя объединить контакт с самим собой")
+
+    conn = _get_db()
+    rows = conn.execute("SELECT * FROM clients WHERE id IN (?, ?)", (data.source_id, data.target_id)).fetchall()
+    src = tgt = None
+    for r in rows:
+        d = _row(r)
+        if d["id"] == data.source_id:
+            src = d
+        if d["id"] == data.target_id:
+            tgt = d
+    if not src or not tgt:
+        conn.close()
+        raise HTTPException(404, "Контакт не найден")
+    if src.get("merged_into_id"):
+        conn.close()
+        raise HTTPException(409, "Исходный контакт уже объединён")
+    if tgt.get("merged_into_id"):
+        conn.close()
+        raise HTTPException(409, "Целевой контакт уже объединён")
+
+    # 1. Перенос истории на target
+    for table in ("telegram_messages", "notes", "tasks", "test_results", "client_tags", "client_labels"):
+        try:
+            conn.execute(f"UPDATE {table} SET client_id = ? WHERE client_id = ?", (data.target_id, data.source_id))
+        except Exception as ex:
+            logger.warning("merge: table %s skipped: %s", table, ex)
+    conn.execute("UPDATE deals SET client_id = ? WHERE client_id = ?", (data.target_id, data.source_id))
+    conn.execute("UPDATE activity SET client_id = ? WHERE client_id = ?", (data.target_id, data.source_id))
+
+    # 2. Идентичность: primary у target, остальное — в extra_*
+    def _load_extra(v):
+        try:
+            return json.loads(v) if v else []
+        except Exception:
+            return []
+
+    tgt_nicks = _load_extra(tgt.get("extra_telegram_nicks"))
+    tgt_phones = _load_extra(tgt.get("extra_phones"))
+    if src.get("telegram_nick") and src["telegram_nick"].lower() != (tgt.get("telegram_nick") or "").lower():
+        tgt_nicks.append(src["telegram_nick"])
+    if src.get("phone") and src["phone"] != tgt.get("phone"):
+        tgt_phones.append(src["phone"])
+    tgt_nicks = sorted(set(n for n in tgt_nicks if n))
+    tgt_phones = sorted(set(p for p in tgt_phones if p))
+    # пустые поля target заполняем значениями source (COALESCE-семантика, как в merge.ts)
+    updates = {}
+    for k in ("telegram_nick", "phone", "source", "summary", "telegram_id", "notion_page_id"):
+        if not (tgt.get(k) or "").strip() and (src.get(k) or "").strip():
+            updates[k] = src[k]
+    set_clause = ", ".join(f"{k} = ?" for k in updates)
+    params = list(updates.values())
+    params.extend([
+        json.dumps(tgt_nicks, ensure_ascii=False),
+        json.dumps(tgt_phones, ensure_ascii=False),
+        data.source_id,
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        data.target_id,
+    ])
+    conn.execute(
+        f"UPDATE clients SET {set_clause}, extra_telegram_nicks = ?, extra_phones = ?, merged_into_id = ?, updated_at = ? WHERE id = ?",
+        params,
+    )
+
+    # 3. Событие в ленту
+    conn.execute(
+        "INSERT INTO activity (client_id, kind, title, body, details, author) VALUES (?, 'system', ?, ?, ?, 'merge')",
+        (data.target_id, "Контакты объединены",
+         f"Контакт «{src.get('name') or data.source_id}» слит с «{tgt.get('name') or data.target_id}»",
+         json.dumps({"merged_from": data.source_id}, ensure_ascii=False)),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "target_id": data.target_id, "merged_from": data.source_id,
+            "extra_telegram_nicks": tgt_nicks, "extra_phones": tgt_phones}
 
 
 @app.get("/api/clients/{client_id}")
@@ -2074,6 +2446,10 @@ async def patch_client(client_id: int, data: ClientPatch):
             (data.responsible_person, client_id),
         )
     conn.commit()
+    # Смена этапа воронки — событие в ленте контакта
+    if data.status and row.get("status") and data.status != row.get("status"):
+        add_activity(client_id, kind="stage_change",
+                     title=f"Этап: {row.get('status')} → {data.status}", body="", author="user")
     conn.close()
     return {"ok": True}
 
@@ -2102,7 +2478,7 @@ async def search_clients(q: str = ""):
 @app.post("/api/quiz/submit")
 async def quiz_submit(result: QuizSubmit):
     """Принять результат теста. Пишет в локальную БД + Notion."""
-    source_label = "ШШ Женский" if result.test_type == "female" else "Лучший любовник"
+    source_label = {"female": "ШШ Женский", "male_freedom": "ШШ Мужская", "rpp": "РПП"}.get(result.test_type, "Лучший любовник")
 
     # Не сохраняем анонимов без контакта
     has_contact = bool(result.telegram_id or result.telegram_username or result.name or result.phone)
@@ -2252,6 +2628,16 @@ async def quiz_submit(result: QuizSubmit):
 
         existing_id = _find_mens_result(conn, telegram_id=result.telegram_id or "", username=result.telegram_username or "")
 
+        # Мужская шкала: канонические метрики — тревожность и зажатость (больше = хуже).
+        # Legacy-колонки заполняем теми же значениями, чтобы старые отчёты не видели нули.
+        if result.test_type == "male_freedom":
+            if not result.anxiety_score and result.freedom_score:
+                result.anxiety_score = result.freedom_score
+            if not result.suppression_score and result.sexuality_score:
+                result.suppression_score = result.sexuality_score
+            result.freedom_score = result.anxiety_score
+            result.sexuality_score = result.suppression_score
+
         total_score = result.total_score or result.score or 0
         # Если phone_requested или phone уже проставлен — не затираем, оставляем для поллинга
         if result.phone_requested:
@@ -2331,7 +2717,7 @@ async def quiz_submit(result: QuizSubmit):
     if not client_id:
         cur = conn.execute(
             "INSERT INTO clients (notion_page_id, name, telegram_nick, telegram_id, phone, status, source) "
-            "VALUES (?, ?, ?, ?, ?, 'Выдать контент', ?)",
+            "VALUES (?, ?, ?, ?, ?, 'Контакт', ?)",
             (notion_id, result.name or result.telegram_username or "Аноним",
              result.telegram_username or result.telegram_id or "", result.telegram_id or "", result.phone or "", source_label))
         if USE_PG:
@@ -2372,11 +2758,13 @@ async def quiz_submit(result: QuizSubmit):
         # Female test — INSERT как обычно
         conn.execute(
             "INSERT INTO test_results (client_id, telegram_id, telegram_username, name, last_name, phone, age, test_type, "
-            "freedom_score, sexuality_score, total_score, level, diagnosis, utm_source, utm_medium, utm_campaign, start_param, intent, state, answers) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "freedom_score, sexuality_score, anxiety_score, suppression_score, total_score, level, diagnosis, "
+            "utm_source, utm_medium, utm_campaign, start_param, intent, state, answers) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (client_id, result.telegram_id or "", result.telegram_username or "", result.name or "", result.last_name or "",
              phone, result.age,
-             result.test_type, result.freedom_score, result.sexuality_score, total_score,
+             result.test_type, result.freedom_score, result.sexuality_score,
+             result.anxiety_score, result.suppression_score, total_score,
              result.level, result.diagnosis, result.utm_source or "", result.utm_medium or "", result.utm_campaign or "",
              result.start_param or "", result.intent or "", result.state or "", json.dumps(result.answers or [])))
 
@@ -2385,10 +2773,15 @@ async def quiz_submit(result: QuizSubmit):
 
     # Заметка
     if result.state == "completed_test":
-        test_label = "ШШ Женский" if result.test_type == "female" else "Лучший любовник"
+        test_label = {"female": "ШШ Женский", "male_freedom": "ШШ Мужская", "rpp": "РПП"}.get(result.test_type, "Лучший любовник")
         conn.execute(
             "INSERT INTO notes (client_id, text) VALUES (?, ?)",
-            (client_id, f"📊 Прошёл(ла) {test_label} — {total_score}/{'30' if result.test_type == 'mens' else '10'}, уровень: {result.level or '—'}"),
+            (client_id, (
+                f"📊 Прошёл {test_label} — тревожность {result.anxiety_score or result.freedom_score or 0}/68, "
+                f"зажатость {result.suppression_score or result.sexuality_score or 0}/49"
+                if result.test_type == "male_freedom" else
+                f"📊 Прошёл(ла) {test_label} — {total_score}/{'30' if result.test_type == 'mens' else '10'}, уровень: {result.level or '—'}"
+            )),
         )
 
     if USE_PG:
@@ -2417,7 +2810,18 @@ async def quiz_submit(result: QuizSubmit):
 
     # Запуск цепочки прогрева (только если есть контакт)
     if tr_id:
-        chain_variant = _level_to_variant(result.level) if result.test_type == "mens" else "any"
+        if result.test_type == "mens":
+            chain_variant = _level_to_variant(result.level)
+        elif result.test_type == "male_freedom" and result.state != "legacy":
+            # тревожность: больше = хуже → high = самый тревожный
+            anx_ = result.anxiety_score or result.freedom_score or 0
+            chain_variant = "high" if anx_ >= 51 else ("mid" if anx_ >= 34 else "low")
+        elif result.test_type == "rpp":
+            # РПП: балл 0…100, больше = хуже
+            rpp_ = result.total_score or result.score or 0
+            chain_variant = "high" if rpp_ > 60 else ("mid" if rpp_ > 20 else "low")
+        else:
+            chain_variant = "any"
         asyncio.ensure_future(_start_chain(tr_id, result.telegram_id, result.telegram_username or '', result.test_type, 'completed', chain_variant))
 
     # Отправка видео в бота при completed_test
@@ -2768,6 +3172,42 @@ VIDEO_CATALOG = {
             ),
         },
     },
+    "aicommand": {
+        "video_ai_command": {
+            "file_id": os.environ.get("AI_COMMAND_VIDEO_FILE_ID", ""),
+            "duration": 3245,
+            "width": 1280,
+            "height": 720,
+            "supports_streaming": True,
+            "buttons": [
+                [{"text": "📺 YouTube", "url": "https://youtu.be/ydFeg4srep0"}],
+                [{"text": "▶️ VK Видео", "url": "https://vkvideo.ru/video-215480274_456239143?list=ln-a8ZDbFgnUMwSajmj9v"}],
+                [{"text": "⬇️ Скачать видео", "url": "https://strah.fun/aibot/video/ai-command-720.mp4"}],
+            ],
+            "caption": (
+                "<b>Я собрал себе ИИ-команду. Вот что она делает за 54 минуты</b>\n\n"
+                "Смотреть на площадках →\n\n"
+                "00:00 — Я собрал и AI-команду\n"
+                "01:45 — Не программист: всё сделано в одиночку\n"
+                "03:29 — Indigo Lab: каждый пиксель сделали мои агенты\n"
+                "07:30 — Живая команда стоит ~500 000 ₽/мес\n"
+                "09:01 — Telegram Mini App: женский тест\n"
+                "12:40 — LMS: свои видеокурсы RU/EN\n"
+                "17:20 — Мои агенты в Telegram\n"
+                "19:46 — Как я писал книгу: по главе в неделю\n"
+                "22:22 — Древо до XVIII века и архивы\n"
+                "28:42 — Транскрипт → саммари → контент\n"
+                "30:24 — «Хроники Шумкина»: ни одной буквы руками\n"
+                "34:16 — Дизайнер-агент: генерит обложки\n"
+                "35:55 — Маркетолог: SEO-статьи на strah.fun\n"
+                "40:48 — Юрист: правит договоры\n"
+                "44:49 — CRM и воронка в Telegram\n"
+                "46:29 — Мастермайнд: 5 встреч по 5–10 человек\n"
+                "50:31 — Кодовое слово\n"
+                "53:07 — Когда следующий набор"
+            ),
+        },
+    },
     "female": {
         "video1": {
             "file_id": "BAACAgIAAxkBAAPHaiWXyJi886oQo81KXQ9oWBDYWboAAmGrAAI_SDBJOOQN9ekl79Q7BA",
@@ -2833,6 +3273,588 @@ async def quiz_send_video(data: dict):
     video_key = data.get("video_key", "video1")
     ok, err = await _send_video_to_user(telegram_id, test_type, video_key)
     return {"ok": ok, "error": err}
+
+
+# ─── AI-команда: лиды из мини-аппа ─────────────────────────────────────────────
+
+def _verify_telegram_init_data(init_data: str, bot_token: str) -> bool:
+    """Проверка подписи Telegram initData (HMAC-SHA256 по secret_key)."""
+    if not init_data or not bot_token:
+        return False
+    try:
+        import hmac, hashlib, urllib.parse
+        pairs = dict(urllib.parse.parse_qsl(init_data))
+        received = pairs.pop("hash", "")
+        if not received:
+            return False
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+        expected = hmac.new(secret, data_check_string.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, received)
+    except Exception:
+        return False
+
+
+class AiCommandLeadRequest(BaseModel):
+    telegram_id: str = ""
+    first_name: str = ""
+    last_name: str = ""
+    username: str = ""
+    start_param: str = ""
+    role: str = ""
+    role_other: str = ""
+    site: str = ""
+    session_price: str = ""
+    records_sessions: str = ""
+    does_summaries: str = ""
+    has_assistant: str = ""
+    ai_experience: str = ""
+    pain_point: str = ""
+    utm_source: str = ""
+    utm_medium: str = ""
+    utm_campaign: str = ""
+    init_data: str = ""
+
+
+@app.get("/api/ai-command-leads")
+def list_ai_command_leads():
+    """Список лидов AI-команды для дашборда CRM."""
+    db = _get_db()
+    try:
+        rows = db.execute(
+            """SELECT l.*, c.name AS client_name, c.telegram_nick, c.status AS client_status
+               FROM ai_command_leads l
+               LEFT JOIN clients c ON c.id = l.client_id
+               ORDER BY l.id DESC LIMIT 2000"""
+        ).fetchall()
+        return {"ok": True, "leads": [dict(r) for r in rows]}
+    finally:
+        db.close()
+
+def _parse_start_param(start_param: str) -> dict:
+    """Разобрать startapp-метку в utm-поля.
+
+    Поддерживаемые форматы (Telegram ограничивает startapp 64 символами,
+    разрешены A-Za-z0-9_-):
+      * "src_b17__med_tg__camp_ai"     → utm_source=b17, utm_medium=tg, utm_campaign=ai
+      * "b17" / "tg_b17" / "ch_sex_afisha" → utm_source=<код>, остальное пусто
+    Реестр кодов (таблица ai_command_sources) переопределяет метки.
+    """
+    out = {"utm_source": "", "utm_medium": "", "utm_campaign": "", "label": "", "channel": ""}
+    raw = (start_param or "").strip()
+    if not raw:
+        return out
+    # Разделитель частей: "-" (Telegram нормализует "__" в /start-параметре).
+    # Формат: src_<канал>-med_<тип>-camp_<кампания>-ch_<канал>
+    # Внутри значения "__" тоже допускается — приводим к "-" для совместимости.
+    parts = [p for p in raw.replace("__", "-").split("-") if p]
+    for p in parts:
+        if p.startswith("src_"):
+            out["utm_source"] = p[4:]
+        elif p.startswith("med_"):
+            out["utm_medium"] = p[4:]
+        elif p.startswith("camp_"):
+            out["utm_campaign"] = p[5:]
+        elif p.startswith("ch_"):
+            out["channel"] = p[3:]
+            if not out["utm_source"]:
+                out["utm_source"] = p[3:]
+        elif not out["utm_source"]:
+            out["utm_source"] = p
+    # Свободная метка: любой код, которого нет в реестре, трактуем как рекламный канал.
+    # Формат: src_<source>__med_<medium>__camp_<campaign>__ch_<канал>
+    # Если префиксов нет — весь код становится utm_source (сырой код канала).
+    if not out["utm_source"]:
+        out["utm_source"] = raw
+    if not out["channel"]:
+        out["channel"] = out["utm_source"]
+    if raw and not out["label"]:
+        out["label"] = raw
+    # Реестр: код может задавать полный набор меток
+    try:
+        db = _get_db()
+        try:
+            row = db.execute(
+                "SELECT label, channel, utm_source, utm_medium, utm_campaign "
+                "FROM ai_command_sources WHERE code = ? AND is_active = 1",
+                (raw,),
+            ).fetchone()
+        finally:
+            db.close()
+        if row:
+            out["label"] = row["label"] or ""
+            out["channel"] = row["channel"] or out["channel"]
+            out["utm_source"] = row["utm_source"] or out["utm_source"]
+            out["utm_medium"] = row["utm_medium"] or out["utm_medium"]
+            out["utm_campaign"] = row["utm_campaign"] or out["utm_campaign"]
+    except Exception:
+        logger.warning("Не удалось прочитать реестр меток для %s", raw, exc_info=True)
+    return out
+
+
+class AiSourceCreate(BaseModel):
+    code: str
+    label: str = ""
+    channel: str = ""
+    utm_source: str = ""
+    utm_medium: str = ""
+    utm_campaign: str = ""
+
+
+@app.get("/api/ai-command/funnel")
+def ai_command_funnel(days: int = 30, group_by: str = "campaign"):
+    """Воронка AI-команды: заход на лендинг → клик в бота → старт → заявка → видео.
+
+    Шаги считаются по метке (utm_source/utm_medium/utm_campaign) во всех таблицах:
+      views   — ai_command_clicks с event='view'   (заход на лендинг с рекламной меткой)
+      clicks  — ai_command_clicks с event='click'  (клик по CTA в мини-апп)
+      starts  — ai_command_starts                   (старт бота)
+      leads   — ai_command_leads                    (анкета заполнена)
+      videos  — лиды с video_sent=1                (видео реально отправлено)
+
+    group_by: campaign | source | medium
+    """
+    try:
+        days = max(1, min(int(days), 365))
+    except Exception:
+        days = 30
+    if group_by not in ("campaign", "source", "medium"):
+        group_by = "campaign"
+
+    db = _get_db()
+    try:
+        sources = db.execute(
+            "SELECT code, label, channel, utm_source, utm_medium, utm_campaign "
+            "FROM ai_command_sources"
+        ).fetchall()
+    except Exception:
+        sources = []
+
+    # реестр меток: (source, medium, campaign) -> человекочитаемое название
+    labels = {}
+    for s in sources:
+        key = (s["utm_source"] or "", s["utm_medium"] or "", s["utm_campaign"] or "")
+        if any(key):
+            labels.setdefault(key, s["label"] or s["code"] or "")
+
+    def _bucket(row):
+        src = row.get("utm_source") or row.get("source") or ""
+        med = row.get("utm_medium") or row.get("medium") or ""
+        camp = row.get("utm_campaign") or row.get("campaign") or ""
+        if group_by == "source":
+            return src or "(без метки)"
+        if group_by == "medium":
+            return (src + " / " + med).strip(" /") or "(без метки)"
+        return camp or med or src or "(без метки)"
+
+    def _key(row):
+        return (row.get("utm_source") or row.get("source") or "",
+                row.get("utm_medium") or row.get("medium") or "",
+                row.get("utm_campaign") or row.get("campaign") or "")
+
+    out = {}
+
+    def _b(key_tuple, step):
+        label = labels.get(key_tuple, "")
+        b = out.get(key_tuple)
+        if b is None:
+            b = {
+                "source": key_tuple[0], "medium": key_tuple[1], "campaign": key_tuple[2],
+                "label": label, "views": 0, "clicks": 0, "starts": 0, "leads": 0, "videos": 0,
+            }
+            out[key_tuple] = b
+        b[step] += 1
+        return b
+
+    since = f"-{days} days"
+
+    try:
+        rows = db.execute(
+            "SELECT source, medium, campaign, event, created_at FROM ai_command_clicks "
+            "WHERE created_at >= to_char(now() - (? || ' days')::interval, 'YYYY-MM-DD HH24:MI:SS')",
+            (days,),
+        ).fetchall()
+    except Exception:
+        rows = db.execute(
+            "SELECT source, medium, campaign, event, created_at FROM ai_command_clicks "
+            f"WHERE created_at >= to_char(now() + '{since}'::interval, 'YYYY-MM-DD HH24:MI:SS')"
+        ).fetchall()
+
+    for r in rows:
+        kt = (r.get("source") or "", r.get("medium") or "", r.get("campaign") or "")
+        ev = (r.get("event") or "click").lower()
+        if ev == "view":
+            _b(kt, "views")
+        else:
+            _b(kt, "clicks")
+
+    for r in db.execute(
+        "SELECT utm_source, utm_medium, utm_campaign, created_at FROM ai_command_starts "
+        f"WHERE created_at >= to_char(now() + '{since}'::interval, 'YYYY-MM-DD HH24:MI:SS')"
+    ).fetchall():
+        _b(_key(r), "starts")
+
+    for r in db.execute(
+        "SELECT utm_source, utm_medium, utm_campaign, video_sent, created_at FROM ai_command_leads "
+        f"WHERE created_at >= to_char(now() + '{since}'::interval, 'YYYY-MM-DD HH24:MI:SS')"
+    ).fetchall():
+        b = _b(_key(r), "leads")
+        if r.get("video_sent"):
+            b["videos"] += 1
+
+    rows_out = []
+    for b in out.values():
+        def _pct(a, bb):
+            return round(a * 100.0 / bb, 1) if bb else 0.0
+        b["ctr"] = _pct(b["clicks"], b["views"]) if b["views"] else None
+        b["click_to_start"] = _pct(b["starts"], b["clicks"]) if b["clicks"] else None
+        b["start_to_lead"] = _pct(b["leads"], b["starts"]) if b["starts"] else None
+        b["lead_to_video"] = _pct(b["videos"], b["leads"]) if b["leads"] else None
+        b["total"] = b["views"] + b["clicks"] + b["starts"] + b["leads"]
+        b["_sort"] = _bucket(b)
+        rows_out.append(b)
+
+    rows_out.sort(key=lambda x: (-x["views"], -x["clicks"], -x["starts"], -x["leads"], x["_sort"]))
+
+    totals = {
+        "views": sum(b["views"] for b in rows_out),
+        "clicks": sum(b["clicks"] for b in rows_out),
+        "starts": sum(b["starts"] for b in rows_out),
+        "leads": sum(b["leads"] for b in rows_out),
+        "videos": sum(b["videos"] for b in rows_out),
+    }
+    for b in rows_out:
+        b.pop("_sort", None)
+
+    return {
+        "ok": True,
+        "days": days,
+        "group_by": group_by,
+        "rows": rows_out,
+        "totals": totals,
+    }
+
+
+@app.get("/api/ai-command/sources")
+def list_ai_sources():
+    """Реестр меток (startapp-кодов) для рекламы."""
+    db = _get_db()
+    try:
+        rows = db.execute(
+            "SELECT * FROM ai_command_sources ORDER BY id DESC LIMIT 500"
+        ).fetchall()
+        return {"ok": True, "sources": [dict(r) for r in rows]}
+    finally:
+        db.close()
+
+
+@app.post("/api/ai-command/sources")
+def create_ai_source(data: AiSourceCreate):
+    db = _get_db()
+    try:
+        code = data.code.strip()
+        if not code:
+            return {"ok": False, "error": "code обязателен"}
+        exists = db.execute(
+            "SELECT id FROM ai_command_sources WHERE code = ?", (code,)
+        ).fetchone()
+        if exists:
+            db.execute(
+                "UPDATE ai_command_sources SET label=?, channel=?, utm_source=?, "
+                "utm_medium=?, utm_campaign=? WHERE code=?",
+                (data.label, data.channel, data.utm_source, data.utm_medium,
+                 data.utm_campaign, code),
+            )
+            db.commit()
+            return {"ok": True, "created": False, "code": code}
+        db.execute(
+            "INSERT INTO ai_command_sources (code, label, channel, utm_source, "
+            "utm_medium, utm_campaign) VALUES (?,?,?,?,?,?)",
+            (code, data.label, data.channel, data.utm_source, data.utm_medium,
+             data.utm_campaign),
+        )
+        db.commit()
+        return {"ok": True, "created": True, "code": code}
+    finally:
+        db.close()
+
+
+@app.get("/api/ai-command/click")
+def ai_command_click(source: str = "", medium: str = "", campaign: str = "",
+                     page: str = "", ref: str = "",
+                     utm_source: str = "", utm_medium: str = "", utm_campaign: str = "",
+                     event: str = "click"):
+    """Метка перехода с лендинга в мини-апп (UTM сохраняется в utm_events).
+
+    Лендинги шлют параметры как utm_source/utm_medium/utm_campaign,
+    часть интеграций — как source/medium/campaign. Принимаем оба варианта:
+    приоритет у явного source, иначе берём utm_*.
+    event: click (переход в бота) | view (заход на лендинг).
+    """
+    source = source or utm_source
+    medium = medium or utm_medium
+    campaign = campaign or utm_campaign
+    db = _get_db()
+    try:
+        db.execute(
+            "INSERT INTO ai_command_clicks (source, medium, campaign, page, ref, event) "
+            "VALUES (?,?,?,?,?,?)",
+            (source, medium, campaign, page, ref, event or "click"),
+        )
+        db.commit()
+        return {"ok": True}
+    finally:
+        db.close()
+
+
+@app.get("/api/ai-command/clicks")
+def ai_command_clicks_list(limit: int = 200):
+    db = _get_db()
+    try:
+        rows = db.execute(
+            "SELECT * FROM ai_command_clicks ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return {"ok": True, "clicks": [dict(r) for r in rows]}
+    finally:
+        db.close()
+
+
+@app.get("/api/quiz/link")
+def quiz_link(test_type: str = "male_freedom", utm_source: str = "", utm_medium: str = "",
+              utm_campaign: str = ""):
+    """Сгенерировать рекламные ссылки на тест Шумкина.
+
+    Отдаёт три формы:
+      * bot_link   — t.me/<бот>?start=<метка>: метка летит в /start, бот отдаёт
+                     кнопку мини-аппа уже с подставленными utm_*
+      * direct     — прямая ссылка на мини-апп с ?utm_source=...
+      * menu_link  — ссылка на бота (для кнопки меню)
+    """
+    parts = []
+    if utm_source:
+        parts.append("src_" + utm_source)
+    if utm_medium:
+        parts.append("med_" + utm_medium)
+    if utm_campaign:
+        parts.append("camp_" + utm_campaign)
+    start = "-".join(parts)
+
+    bots = {
+        "male_freedom": (MENS_SCALE_BOT_USERNAME, MENS_SCALE_MINIAPP_URL),
+        "female": ("shumkinscalebot", "https://shumkinscale.strah.fun"),
+    }
+    bot, app = bots.get(test_type, bots["male_freedom"])
+
+    bot_link = f"https://t.me/{bot}" + (f"?start={start}" if start else "")
+    direct = app + (("&" if "?" in app else "?") + "utm_source=" + utm_source if utm_source else "")
+    return {"ok": True, "test_type": test_type, "startapp": start,
+            "bot_link": bot_link, "direct_link": direct, "miniapp_link": app,
+            "menu_link": f"https://t.me/{bot}",
+            "assistant_link": MENS_SCALE_ASSISTANT_LINK}
+
+
+@app.get("/api/ai-command/link")
+def ai_command_link(code: str = "", utm_source: str = "", utm_medium: str = "",
+                    utm_campaign: str = ""):
+    """Сгенерировать ссылку на бота с меткой для рекламы.
+
+    ВАЖНО (проверено 22.11.2026 на живом боте):
+    - У @ai4psybot НЕТ Main Mini App с short_name — задана только кнопка меню
+      (setChatMenuButton). Поэтому `t.me/ai4psybot/form` открывает СТРАНИЦУ
+      ЗАПУСКА бота с кнопкой "OPEN APP", а `?startapp=` в ней ИГНОРИРУЕТ.
+    - `t.me/ai4psybot?start=CODE` — РАБОЧАЯ форма: метка прилетает боту в
+      команде `/start CODE`, ловится в CRM (_capture_bot_start: ник + utm),
+      бот в ответ шлёт кнопку мини-аппа с уже подставленными utm_*.
+    - `https://strah.fun/aibot/miniapp.html?tgWebAppStartParam=CODE` — тоже
+      рабочая форма (Telegram кладёт метку в initDataUnsafe.start_param),
+      НО бот при этом НЕ получает /start → ник в CRM попадёт только из
+      анкеты (req.username), без "Старт бота" в топике.
+    """
+    bot = "ai4psybot"
+    if code:
+        start = code
+    else:
+        parts = []
+        if utm_source:
+            parts.append("src_" + utm_source)
+        if utm_medium:
+            parts.append("med_" + utm_medium)
+        if utm_campaign:
+            parts.append("camp_" + utm_campaign)
+        # Разделитель "-": Telegram схлопывает "__" в /start-параметре.
+        start = "-".join(parts)
+    # Прямая ссылка на мини-апп с меткой в query. tgWebAppStartParam Telegram
+    # доносит до initDataUnsafe.start_param — это РАБОТАЕТ.
+    direct = (f"https://strah.fun/aibot/miniapp.html?tgWebAppStartParam={start}"
+              if start else AI_COMMAND_MINIAPP_URL)
+    # Запасной путь через бота: ?start=CODE (бот ловит ник и переносит utm_* в кнопку).
+    bot_link = f"https://t.me/{bot}?start={start}" if start else f"https://t.me/{bot}"
+    return {"ok": True, "startapp": start, "link": direct,
+            "direct_link": direct, "bot_link": bot_link,
+            "miniapp_link": AI_COMMAND_MINIAPP_URL,
+            "note": ("Рекомендуется ?start=CODE через бота: ловит ник в CRM ДО анкеты "
+                     "и пишет 'Старт бота' в топик. Прямая tgWebAppStartParam тоже "
+                     "работает, но ник попадёт только из анкеты. /form?startapp= НЕ "
+                     "работает — Main Mini App не настроен.")}
+
+
+@app.post("/api/ai-command-leads")
+async def create_ai_command_lead(req: AiCommandLeadRequest):
+    """Лид из мини-аппа AI-команды. Идемпотентно по telegram_id."""
+    bot_token = AI4PSY_BOT_TOKEN or TELEGRAM_BOT_TOKEN
+    if not req.init_data:
+        return {"ok": False, "error": "init_data обязателен — открой анкету внутри Telegram"}
+    if not _verify_telegram_init_data(req.init_data, bot_token):
+        return {"ok": False, "error": "подпись Telegram не прошла проверку"}
+    if not req.telegram_id:
+        return {"ok": False, "error": "telegram_id обязателен"}
+
+    db = _get_db()
+    try:
+        row = db.execute(
+            "SELECT id, client_id FROM ai_command_leads WHERE telegram_id = ?", (req.telegram_id,)
+        ).fetchone()
+        summary = " | ".join(filter(None, [
+            f"Роль: {req.role or req.role_other}",
+            f"Цена сессии: {req.session_price}" if req.session_price else "",
+            f"Сайт: {req.site}" if req.site else "",
+            f"Помощник: {req.has_assistant}" if req.has_assistant else "",
+            f"Опыт с ИИ: {req.ai_experience}" if req.ai_experience else "",
+            f"Главная боль: {req.pain_point}" if req.pain_point else "",
+        ]))
+        nick = f"@{req.username}" if req.username else ""
+        name = " ".join(filter(None, [req.first_name, req.last_name])) or (req.username or req.telegram_id)
+
+        if row:
+            lead_id, client_id = row["id"], row["client_id"]
+            # UTM: явный из запроса побеждает, иначе разбираем start_param
+            # (мини-апп шлёт метку в start_param, а utm_* может быть пустым).
+            _sp_u = _parse_start_param(req.start_param)
+            _eff_src = req.utm_source or _sp_u["utm_source"] or "tg_direct"
+            _eff_med = req.utm_medium or _sp_u["utm_medium"]
+            _eff_camp = req.utm_campaign or _sp_u["utm_campaign"]
+            db.execute(
+                """UPDATE ai_command_leads SET role=?, role_other=?, site=?, session_price=?,
+                   records_sessions=?, does_summaries=?, has_assistant=?, ai_experience=?,
+                   pain_point=?, utm_source=?, utm_medium=?, utm_campaign=?,
+                   start_param=COALESCE(NULLIF(?, ''), start_param)
+                   WHERE id=?""",
+                (req.role, req.role_other, req.site, req.session_price, req.records_sessions,
+                 req.does_summaries, req.has_assistant, req.ai_experience, req.pain_point,
+                 _eff_src, _eff_med, _eff_camp, req.start_param, lead_id),
+            )
+            if client_id:
+                db.execute(
+                    "UPDATE clients SET summary=?, updated_at=datetime('now') WHERE id=?",
+                    (summary, client_id),
+                )
+            created = False
+        else:
+            # Клиент мог уже существовать (telegram_id уникален) — берём его
+            _cr = db.execute(
+                "SELECT id FROM clients WHERE telegram_id = ?", (req.telegram_id,)
+            ).fetchone()
+            if _cr:
+                client_id = _cr["id"]
+                db.execute(
+                    "UPDATE clients SET name=?, telegram_nick=?, source=?, summary=?, "
+                    "updated_at=datetime('now') WHERE id=?",
+                    (name, nick, "AI-команда", summary, client_id),
+                )
+            else:
+                cur = db.execute(
+                    """INSERT INTO clients (name, telegram_nick, telegram_id, status, source, summary)
+                       VALUES (?,?,?,?,?,?) RETURNING id""",
+                    (name, nick, req.telegram_id, "Контакт", "AI-команда", summary),
+                )
+                _r = cur.fetchone()
+                client_id = _r["id"] if _r else None
+                if not client_id:
+                    raise RuntimeError("client_id не получен после INSERT в clients")
+            # Метка из startapp дополняет UTM: приоритет — явный UTM из URL
+            _sp = _parse_start_param(req.start_param)
+            eff_utm_source = req.utm_source or _sp["utm_source"]
+            if not eff_utm_source:
+                # ни UTM, ни startapp — переход напрямую из Telegram (кнопка меню / /start)
+                eff_utm_source = "tg_direct"
+            eff_utm_medium = req.utm_medium or _sp["utm_medium"]
+            eff_utm_campaign = req.utm_campaign or _sp["utm_campaign"]
+            if _sp["utm_source"] and not req.utm_source:
+                summary = (summary + " | " if summary else "") + "Метка: " + (req.start_param or "")
+            cur = db.execute(
+                """INSERT INTO ai_command_leads (client_id, telegram_id, first_name, last_name,
+                   username, start_param, role, role_other, site, session_price, records_sessions,
+                   does_summaries, has_assistant, ai_experience, pain_point, utm_source, utm_medium,
+                   utm_campaign)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id""",
+                (client_id, req.telegram_id, req.first_name, req.last_name, req.username,
+                 req.start_param, req.role, req.role_other, req.site, req.session_price,
+                 req.records_sessions, req.does_summaries, req.has_assistant, req.ai_experience,
+                 req.pain_point, eff_utm_source, eff_utm_medium, eff_utm_campaign),
+            )
+            _r2 = cur.fetchone()
+            lead_id = _r2["id"] if _r2 else None
+            created = True
+
+        if created and AUTO_CLIENT_TASKS_ENABLED:
+            db.execute(
+                "INSERT INTO tasks (client_id, title, type, due_date, status) VALUES (?,?,?,?,?)",
+                (client_id, "Выдать контент + кодовое слово (AI-команда)", "follow_up",
+                 "", "pending"),
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    # Видео сразу после анкеты — в личку. Не через цепочку: цепочка ждёт 60 минут
+    # и шлёт только текст (sendMessage), видео она не отправляет вовсе.
+    try:
+        if req.telegram_id:
+            asyncio.ensure_future(_send_ai_command_video(req.telegram_id))
+    except Exception:
+        pass
+
+    # Цепочка прогрева (напоминания про видео) — как раньше
+    try:
+        if req.telegram_id:
+            asyncio.ensure_future(
+                _start_chain(lead_id or 0, req.telegram_id, req.username or "",
+                             "aicommand", "completed")
+            )
+    except Exception:
+        pass
+
+    # Уведомление в топик «AI для практика — заявки» (без дубля в личку)
+    try:
+        async with httpx.AsyncClient(timeout=15) as tg:
+            _lead_txt = (
+                f"🔥 <b>Новый лид по AI-команде{' (повтор)' if not created else ''}</b>\n\n"
+                f"Имя: {name}\n"
+                f"Роль: {req.role or req.role_other or '—'}\n"
+                f"Цена сессии: {req.session_price or '—'}\n"
+                f"Помощник: {req.has_assistant or '—'}\n"
+                f"Опыт с ИИ: {req.ai_experience or '—'}\n"
+                f"Главная боль: {req.pain_point or '—'}\n"
+                f"Telegram: {req.telegram_id or '—'}"
+                f"{(' @' + req.username) if req.username else ''}\n\n"
+                f"Карточка CRM: /client/{client_id}"
+            )
+            if NOTIFY_BOT_TOKEN:
+                # ТОЛЬКО в топик «AI для практика — заявки» — дубль в личку Антону убран
+                await tg.post(
+                    f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/sendMessage",
+                    json={
+                        "chat_id": ASSISTANT_CHAT_ID or ANTON_CHAT_ID or "121119366",
+                        "message_thread_id": AI_PRACTICE_TOPIC_ID,
+                        "text": _lead_txt,
+                        "parse_mode": "HTML",
+                    },
+                )
+    except Exception:
+        logger.warning("lead notify failed", exc_info=True)
+
+    return {"ok": True, "lead_id": lead_id, "client_id": client_id, "created": created}
+
 
 @app.get("/api/quiz/trigger-video")
 async def quiz_trigger_video(telegram_id: str, video_key: str = "video1", test_type: str = "mens"):
@@ -3124,6 +4146,34 @@ async def chain_state_list(test_type: str = Query("all"), status: str = Query("a
     return {"items": [_row(r) for r in rows]}
 
 
+def _sanitize_tg_html(text: str) -> str:
+    """Починить HTML для Telegram.
+
+    Telegram Bot API в режиме parse_mode=HTML поддерживает ТОЛЬКО набор тегов:
+    b, strong, i, em, u, ins, s, strike, del, span(tg-spoiler), tg-spoiler,
+    a, tg-emoji, code, pre, blockquote. Тега <br> в нём НЕТ вообще —
+    ни <br>, ни <br/>: Telegram отвечает "Unsupported start tag".
+    Перенос строки делается обычным \\n.
+
+    Раньше непарный <br> ронял sendMessage целиком ("can't parse entities") —
+    сообщение не уходило, а цепочка прогрева отменялась. Здесь чиним тихо.
+    """
+    if not text:
+        return text
+    # 1) Любой вариант переноса строки → обычный \n
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    # 2) <hr> и <img> Telegram не понимает — выкидываем
+    text = re.sub(r"<hr\s*/?>", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"<img[^>]*>", "", text, flags=re.IGNORECASE)
+    # 3) Закрываем непарные <b>/<i>/<u>/<s>/<code>
+    for tag in ("b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre"):
+        opens = len(re.findall(rf"<{tag}(?:\s[^>]*)?>", text, flags=re.IGNORECASE))
+        closes = len(re.findall(rf"</{tag}>", text, flags=re.IGNORECASE))
+        if opens > closes:
+            text = text + f"</{tag}>" * (opens - closes)
+    return text
+
+
 async def _send_chain_message(telegram_id: str, text: str, test_type: str, buttons: list | None = None) -> bool:
     """Отправить сообщение через бота (только бот, без fallback на личный аккаунт)."""
     bot_token = _test_bot_token(test_type)
@@ -3131,7 +4181,7 @@ async def _send_chain_message(telegram_id: str, text: str, test_type: str, butto
         logger.warning("chain: no bot token for test_type=%s, tg=%s", test_type, telegram_id)
         return False
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {"chat_id": telegram_id, "text": text, "parse_mode": "HTML"}
+    payload = {"chat_id": telegram_id, "text": _sanitize_tg_html(text), "parse_mode": "HTML"}
     if buttons:
         payload["reply_markup"] = {"inline_keyboard": buttons}
     try:
@@ -3147,6 +4197,27 @@ async def _send_chain_message(telegram_id: str, text: str, test_type: str, butto
     except Exception as e:
         logger.warning("chain: send exception tg=%s test=%s: %s", telegram_id, test_type, e)
         return False
+
+
+async def _send_ai_command_video(telegram_id: str) -> bool:
+    """Отправить видео «AI-команда» в личку сразу после заполнения анкеты."""
+    ok, err = await _send_video_to_user(telegram_id, "aicommand", "video_ai_command")
+    if ok:
+        logger.info("ai-command video sent -> tg=%s", telegram_id)
+        # Фикс аналитики: отмечаем в лиде, что видео реально ушло
+        try:
+            db = _get_db()
+            db.execute(
+                "UPDATE ai_command_leads SET video_sent = 1 WHERE telegram_id = ?",
+                (str(telegram_id),),
+            )
+            db.commit()
+            db.close()
+        except Exception:
+            logger.warning("video_sent update failed tg=%s", telegram_id, exc_info=True)
+    else:
+        logger.warning("ai-command video FAILED -> tg=%s: %s", telegram_id, err)
+    return ok
 
 
 async def _send_video_to_user(telegram_id: str | None, test_type: str, video_key: str) -> tuple[bool, str | None]:
@@ -3165,6 +4236,12 @@ async def _send_video_to_user(telegram_id: str | None, test_type: str, video_key
                 "chat_id": telegram_id, "video": video_info["file_id"],
                 "caption": video_info["caption"], "parse_mode": "HTML",
             }
+            # Явные атрибуты: без них Telegram-клиент растягивает кадр (баг при загрузке через Bot API)
+            for k in ("duration", "width", "height"):
+                if video_info.get(k):
+                    payload[k] = video_info[k]
+            if video_info.get("supports_streaming"):
+                payload["supports_streaming"] = True
             if video_info.get("buttons"):
                 payload["reply_markup"] = {"inline_keyboard": video_info["buttons"]}
             resp = await tg.post(f"https://api.telegram.org/bot{bot_token}/sendVideo", json=payload)
@@ -3176,6 +4253,11 @@ async def _send_video_to_user(telegram_id: str | None, test_type: str, video_key
 
 # Пауза перед первым сообщением цепочки (минуты). Чтобы не залпом после PDF + видео.
 CHAIN_FIRST_DELAY_MINUTES = 60
+
+# Минимальный интервал между двумя сообщениями ОДНОЙ цепочки (минуты).
+# Нижняя граница: человек не должен получать 2-3 сообщения подряд за 5 минут.
+# Считается от планового next_send_at, а не от момента фактической отправки.
+CHAIN_MIN_GAP_MINUTES = 180
 
 # Кнопки прогрева: «Забрать чит-код» → личка ассистента, «Вернуться к тесту» → deep-link Mini App.
 ASSISTANT_CHITCODE_LINK = "https://t.me/tonyroar?text=Хочу%20чит-код"
@@ -3230,6 +4312,16 @@ async def _start_chain(test_result_id: int, telegram_id: str, telegram_username:
         ).fetchone()
         if existing:
             return
+        # Защита от дублей по telegram_id: у AIM каждая анкета = свой lead_id,
+        # поэтому один человек может заполнить анкету несколько раз и получить
+        # несколько активных цепочек → залп сообщений. Держим максимум одну
+        # активную цепочку на (telegram_id, test_type, trigger).
+        dup = conn.execute(
+            "SELECT id FROM chain_state WHERE telegram_id = ? AND test_type = ? AND trigger = ? AND status = 'active'",
+            (telegram_id, test_type, trigger)
+        ).fetchone()
+        if dup:
+            return
         first_send_at = datetime.now() + timedelta(minutes=CHAIN_FIRST_DELAY_MINUTES)
         conn.execute(
             "INSERT INTO chain_state (test_result_id, telegram_id, test_type, trigger, current_step, next_send_at, status, variant) VALUES (?, ?, ?, ?, 0, ?, 'active', ?)",
@@ -3251,8 +4343,23 @@ async def _process_chains():
         ).fetchall()
         # Дедупликация: не больше 1 сообщения за цикл на один telegram_id
         sent_tg_ids: set[str] = set()
+        # Глобальный антизалп: последнее сообщение этому человеку (любая цепочка)
+        # не должно быть свежее CHAIN_MIN_GAP_MINUTES. Без этого проверки «сдвинул
+        # next_send_at назад» → два-три сообщения подряд за 5 минут.
+        recent = conn.execute(
+            "SELECT telegram_id, MAX(last_sent_at) AS last_at FROM chain_state "
+            "WHERE last_sent_at IS NOT NULL AND last_sent_at <> '' GROUP BY telegram_id"
+        ).fetchall()
+        too_recent: set[str] = set()
+        cutoff = (datetime.now() - timedelta(minutes=CHAIN_MIN_GAP_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        for row in recent:
+            if row["last_at"] and row["last_at"] > cutoff:
+                too_recent.add(row["telegram_id"])
         for cs in rows:
             if cs["telegram_id"] in sent_tg_ids:
+                continue
+            if cs["telegram_id"] in too_recent:
+                # Слишком недавно писали — откладываем, не отменяем
                 continue
 
             trigger = cs["trigger"]
@@ -3285,8 +4392,10 @@ async def _process_chains():
                 deadline_str = _format_deadline(dl_row["offer_deadline_at"]) if dl_row and dl_row["offer_deadline_at"] else "сегодня"
                 text = text.replace("{deadline}", deadline_str)
 
-            # Кнопка зависит от триггера: покупка → личка ассистента, бросил → назад в тест
-            if trigger == "completed":
+            # Кнопка зависит от теста и триггера
+            if cs["test_type"] == "aicommand":
+                buttons = [[{"text": "Получить кодовое слово", "url": ASSISTANT_CHITCODE_LINK}]]
+            elif trigger == "completed":
                 buttons = [[{"text": "Забрать чит-код", "url": ASSISTANT_CHITCODE_LINK}]]
             else:
                 buttons = [[{"text": "Вернуться к тесту", "url": RETURN_TEST_LINK}]]
@@ -3295,7 +4404,20 @@ async def _process_chains():
             if sent:
                 sent_tg_ids.add(cs["telegram_id"])
                 delay = msg["delay_minutes"]
-                next_send = datetime.now() + timedelta(minutes=delay)
+                # Защита от залпа: интервал до следующего сообщения считаем от ПЛАНА
+                # (next_send_at), а не от момента фактической отправки. Иначе при
+                # ручном/повторном запуске обработчика шаги уходят подряд — человек
+                # получает 2-3 сообщения за 5 минут. Плюс нижняя граница: не чаще
+                # одного сообщения в CHAIN_MIN_GAP_MINUTES на человека.
+                prev_due = cs["next_send_at"] or now_str
+                try:
+                    base = datetime.strptime(prev_due, "%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    base = datetime.now()
+                next_send = base + timedelta(minutes=delay)
+                min_gap = base + timedelta(minutes=CHAIN_MIN_GAP_MINUTES)
+                if next_send < min_gap:
+                    next_send = min_gap
                 conn.execute(
                     "UPDATE chain_state SET current_step = ?, last_sent_at = ?, next_send_at = ? WHERE id = ?",
                     (next_step, now_str, next_send.strftime("%Y-%m-%d %H:%M:%S"), cs["id"])
@@ -3373,6 +4495,238 @@ async def _reply_start_indigo(chat_id: str, payload: str, bot_token: str, tg):
         logger.warning("start reply error (Indigo): %s", e)
 
 
+AI_COMMAND_MINIAPP_URL = os.environ.get("AI_COMMAND_MINIAPP_URL", "https://strah.fun/aibot/miniapp.html")
+AI_COMMAND_POSTER_URL = os.environ.get("AI_COMMAND_POSTER_URL", "https://strah.fun/aibot/img/welcome-bot-v2.jpg")
+
+# ── Мужская Шкала Шумкина (бот @shumkinmentestbot) ───────────────────────────
+# ⚠️ Telegram кэширует фото по URL НАВСЕГДА — при смене картинки менять имя файла.
+MENS_SCALE_MINIAPP_URL = os.environ.get("MENS_SCALE_MINIAPP_URL", "https://shumkinscalemen.strah.fun")
+MENS_SCALE_POSTER_URL = os.environ.get("MENS_SCALE_POSTER_URL", "https://shumkinscalemen.strah.fun/img/bot_poster.webp")
+MENS_SCALE_BOT_USERNAME = os.environ.get("MENS_SCALE_BOT_USERNAME", "shumkinmentestbot")
+MENS_SCALE_ASSISTANT_LINK = os.environ.get("MENS_SCALE_ASSISTANT_LINK", "https://t.me/tonyroar?text=%D0%A8%D0%9A%D0%90%D0%9B%D0%90")
+
+# ⚠️ Telegram кэширует фото по URL НАВСЕГДА. Сменил файл на месте — бот продолжил
+# слать старую версию (проверено: даже ?v=2 не помогает). Поэтому новое имя файла.
+
+
+def _capture_bot_start(telegram_id: str, username: str, first_name: str, last_name: str,
+                       start_param: str) -> dict:
+    """Зафиксировать /start в боте AI-команды: ловим никнейм ДО заполнения анкеты.
+
+    Источник метки — /start-параметр ссылки вида t.me/ai4psybot?start=src_канал__med_...
+    Формат Telegram: /start принимает [A-Za-z0-9_-], поэтому "__" — валидный разделитель.
+    """
+    if not telegram_id:
+        return {}
+    sp = _parse_start_param(start_param)
+    db = _get_db()
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS ai_command_starts (id SERIAL PRIMARY KEY, "
+            "telegram_id TEXT DEFAULT '', username TEXT DEFAULT '', first_name TEXT DEFAULT '', "
+            "last_name TEXT DEFAULT '', start_param TEXT DEFAULT '', utm_source TEXT DEFAULT '', "
+            "utm_medium TEXT DEFAULT '', utm_campaign TEXT DEFAULT '', client_id INTEGER, "
+            "created_at TEXT DEFAULT (to_char(now(), 'YYYY-MM-DD HH24:MI:SS')))"
+        )
+        nick = ("@" + username) if username else ""
+        name = (first_name + (" " + last_name if last_name else "")).strip() or nick or telegram_id
+        row = db.execute(
+            "SELECT id, client_id FROM ai_command_starts WHERE telegram_id = ?", (telegram_id,)
+        ).fetchone()
+        if row:
+            db.execute(
+                "UPDATE ai_command_starts SET username=?, first_name=?, last_name=?, "
+                "start_param=?, utm_source=?, utm_medium=?, utm_campaign=? WHERE telegram_id=?",
+                (username, first_name, last_name, start_param,
+                 sp["utm_source"] or "tg_direct", sp["utm_medium"], sp["utm_campaign"], telegram_id),
+            )
+            client_id = row["client_id"]
+        else:
+            # Клиента тоже создаём/обновляем, чтобы он появился в CRM сразу
+            crow = db.execute(
+                "SELECT id FROM clients WHERE telegram_id = ?", (telegram_id,)
+            ).fetchone()
+            if crow:
+                # Клиент уже есть — НЕ трогаем его name/source, только фиксируем ник
+                client_id = crow["id"]
+                db.execute(
+                    "UPDATE clients SET telegram_nick=COALESCE(NULLIF(?,''), telegram_nick), "
+                    "updated_at=datetime('now') WHERE id=?",
+                    (nick, client_id),
+                )
+            else:
+                cur = db.execute(
+                    "INSERT INTO clients (name, telegram_nick, telegram_id, status, source, summary) "
+                    "VALUES (?,?,?,?,?,?) RETURNING id",
+                    (name, nick, telegram_id, "Контакт", "AI-команда",
+                     "Зашёл в бот AI-команды" + ((" | Метка: " + start_param) if start_param else "")),
+                )
+                r = cur.fetchone()
+                client_id = r["id"] if r else None
+            db.execute(
+                "INSERT INTO ai_command_starts (telegram_id, username, first_name, last_name, "
+                "start_param, utm_source, utm_medium, utm_campaign, client_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (telegram_id, username, first_name, last_name, start_param,
+                 sp["utm_source"] or "tg_direct", sp["utm_medium"], sp["utm_campaign"], client_id),
+            )
+        db.commit()
+        return {
+            "client_id": client_id,
+            "utm_source": sp["utm_source"] or "tg_direct",
+            "utm_medium": sp["utm_medium"] or "",
+            "utm_campaign": sp["utm_campaign"] or "",
+            "start_param": start_param or "",
+            "username": username or "",
+            "first_name": first_name or "",
+            "last_name": last_name or "",
+            "name": name,
+        }
+    finally:
+        db.close()
+
+
+async def _notify_ai_practice(text: str, tg, thread_id: int = None) -> bool:
+    """Уведомление в топик «AI для практика — заявки» (чат Ассистент для ассистента)."""
+    if not NOTIFY_BOT_TOKEN or not ASSISTANT_CHAT_ID:
+        return False
+    tid = thread_id or AI_PRACTICE_TOPIC_ID
+    try:
+        async with httpx.AsyncClient(timeout=15) as tg2:
+            r = await tg2.post(
+                f"https://api.telegram.org/bot{NOTIFY_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": ASSISTANT_CHAT_ID,
+                    "message_thread_id": tid,
+                    "text": text,
+                    "parse_mode": "HTML",
+                },
+            )
+        return r.status_code == 200
+    except Exception:
+        logger.warning("notify ai practice failed (topic %s)", tid, exc_info=True)
+        return False
+
+
+async def _reply_start_mens_scale(chat_id: str, payload: str, bot_token: str, tg):
+    """Приветствие + постер + кнопка мини-аппа при /start в боте Мужской Шкалы."""
+    app_url = MENS_SCALE_MINIAPP_URL
+    if payload:
+        _sp = _parse_start_param(payload)
+        _q = []
+        if _sp["utm_source"]:
+            _q.append("utm_source=" + _sp["utm_source"])
+        if _sp["utm_medium"]:
+            _q.append("utm_medium=" + _sp["utm_medium"])
+        if _sp["utm_campaign"]:
+            _q.append("utm_campaign=" + _sp["utm_campaign"])
+        if _q:
+            app_url += (("&" if "?" in app_url else "?") + "&".join(_q))
+    try:
+        await tg.post(
+            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+            json={
+                "chat_id": chat_id,
+                "photo": MENS_SCALE_POSTER_URL,
+                "caption": "<b>Шкала Шумкина для мужчин</b>\n"
+                           "25 вопросов о том, что блокирует твою мужскую силу.",
+                "parse_mode": "HTML",
+            },
+        )
+    except Exception as e:
+        logger.warning("welcome photo error (ШШ Мужской): %s", e)
+    try:
+        await tg.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": (
+                    "Привет! Это <b>Шкала Шумкина для мужчин</b> ♂\n\n"
+                    "25 вопросов — и ты увидишь, какие именно страхи и зажимы "
+                    "мешают тебе быть уверенным в постели и в отношениях.\n\n"
+                    "<b>Что ты получишь:</b>\n"
+                    "• Разбор двух шкал — свобода и раскрепощённость\n"
+                    "• <b>PDF-отчёт с рекомендациями</b> — придёт сюда в личку сразу\n"
+                    "• <b>Месяц аудиопрактик Deeps</b> — 40+ студийных медитаций\n"
+                    "• <b>Курс «Звуковые антидепрессанты»</b> — 19 уроков\n\n"
+                    "Погнали 👇"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        {"text": "♂ Пройти диагностику", "web_app": {"url": app_url}},
+                    ]]
+                },
+            },
+        )
+        logger.info("start reply (ШШ Мужской) -> chat %s, utm=%s", chat_id, payload or "-")
+    except Exception as e:
+        logger.warning("start reply error (ШШ Мужской): %s", e)
+
+
+async def _reply_start_ai4psy(chat_id: str, payload: str, bot_token: str, tg):
+    """Приветствие + картинка + кнопка мини-аппа AI-команды при /start."""
+    app_url = AI_COMMAND_MINIAPP_URL
+    if payload:
+        # payload из /start: src_канал__med_... — разбираем в UTM-параметры
+        _sp = _parse_start_param(payload)
+        _q = []
+        if _sp["utm_source"]:
+            _q.append("utm_source=" + _sp["utm_source"])
+        if _sp["utm_medium"]:
+            _q.append("utm_medium=" + _sp["utm_medium"])
+        if _sp["utm_campaign"]:
+            _q.append("utm_campaign=" + _sp["utm_campaign"])
+        if _q:
+            app_url += (("&" if "?" in app_url else "?") + "&".join(_q))
+    # Welcome-картинка (постер видео)
+    try:
+        await tg.post(
+            f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+            json={
+                "chat_id": chat_id,
+                "photo": AI_COMMAND_POSTER_URL,
+                "caption": "<b>AI-команда для психолога</b>\n"
+                           "54 минуты живых примеров: как я собрал AI-команду\n"
+                           "и что это даст твоей практике.",
+                "parse_mode": "HTML",
+            },
+        )
+    except Exception as e:
+        logger.warning("welcome photo error (AI-команда): %s", e)
+    else:
+        logger.info("welcome photo sent (AI-команда) -> chat %s", chat_id)
+    try:
+        await tg.post(
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": (
+                    "Привет! Это ИИ-команда Антона Шумкина 🤖\n\n"
+                    "Я собрал команду агентов, которая делает сайты, контент, обложки, "
+                    "сметы и тексты — без программиста.\n\n"
+                    "<b>Что ты получишь:</b>\n"
+                    "• <b>54 минуты живых примеров</b> — как я собрал AI-команду и что "
+                    "это дало моей практике\n"
+                    "• Готовые инструменты, которые можно взять и применять к себе\n\n"
+                    "<b>Как это работает:</b>\n"
+                    "Ответь на 7 вопросов — это <b>одна минута</b>. "
+                    "Видео придёт сюда в личку сразу после анкеты.\n\n"
+                    "Погнали 👇"
+                ),
+                "parse_mode": "HTML",
+                "reply_markup": {
+                    "inline_keyboard": [[
+                        {"text": "📋 Заполнить анкету и получить видео", "web_app": {"url": app_url}}
+                    ]]
+                },
+            },
+        )
+        logger.info("start reply (AI-команда) -> chat %s, utm=%s", chat_id, payload or "-")
+    except Exception as e:
+        logger.warning("start reply error (AI-команда): %s", e)
+
+
 async def _poll_bot_inbox(bot_token: str, bot_label: str, offset: int = 0):
     """Polling для одного бота: пересылает входящие сообщения в топик 'Нам пишут'."""
     if offset == 0:
@@ -3409,8 +4763,48 @@ async def _poll_bot_inbox(bot_token: str, bot_label: str, offset: int = 0):
                             await _reply_start_indigo(str(user_id), payload, bot_token, tg)
                             _write_offset(bot_label, offset)
                             continue
+                        # Мужская Шкала: приветствие и на пустой /start, и с меткой
+                        if bot_token == MENS_SCALE_BOT_TOKEN:
+                            payload = text.strip()[6:].strip()
+                            await _reply_start_mens_scale(str(user_id), payload, bot_token, tg)
+                            _write_offset(bot_label, offset)
+                            continue
                         # квиз-боты: пустые /start пропускаем, /start с payload идёт в топик как обычно
-                        if len(text.strip()) <= 7:
+                        if len(text.strip()) <= 7 and bot_token != AI4PSY_BOT_TOKEN:
+                            continue
+                        if bot_token == AI4PSY_BOT_TOKEN:
+                            payload = text.strip()[6:].strip()
+                            # Ловим никнейм сразу на /start — до заполнения анкеты
+                            try:
+                                _cap = _capture_bot_start(
+                                    str(user_id),
+                                    user.get("username") or "",
+                                    user.get("first_name") or "",
+                                    user.get("last_name") or "",
+                                    payload,
+                                )
+                                # Старт бота — сигнал в топик «AI для практика — заявки»
+                                try:
+                                    _nm = ("@" + _cap["username"]) if _cap.get("username") else _cap.get("name", "")
+                                    _ch = _cap.get("utm_source") or "—"
+                                    _cmp = _cap.get("utm_campaign") or "—"
+                                    _med = _cap.get("utm_medium") or "—"
+                                    asyncio.ensure_future(_notify_ai_practice(
+                                        "🚀 <b>Старт бота AI-команды</b>\n\n"
+                                        f"Кто: {_nm}\n"
+                                        f"Источник: {_ch}\n"
+                                        f"Канал/среда: {_med}\n"
+                                        f"Кампания: {_cmp}\n"
+                                        f"Метка: <code>{_cap.get('start_param') or '—'}</code>\n\n"
+                                        "Анкета ещё не заполнена — ждём.",
+                                        tg,
+                                    ))
+                                except Exception:
+                                    logger.warning("notify bot start failed", exc_info=True)
+                            except Exception:
+                                logger.warning("capture bot start failed: %s", payload, exc_info=True)
+                            await _reply_start_ai4psy(str(user_id), payload, bot_token, tg)
+                            _write_offset(bot_label, offset)
                             continue
                     # Если человек просит видео (переписал CTA из PDF «Смотреть видео») —
                     # шлём видео напрямую, а не в топик и не гасим цепочку.
@@ -3577,6 +4971,7 @@ async def _start_bot_polling():
         (SELFESTEEM_BOT_TOKEN, "Самооценка"),
         (RPP_BOT_TOKEN, "РПП"),
         (BURNOUT_BOT_TOKEN, "Выгорание"),
+        (AI4PSY_BOT_TOKEN, "AI-команда"),
     ):
         # не дублируем поллинг, если токен совпал с уже опрошенным ботом
         if _tok and _tok not in (QUIZ_BOT_TOKEN, MENS_BOT_TOKEN, INDIGO_BOT_TOKEN):
@@ -3672,25 +5067,45 @@ class TagCreate(BaseModel):
 @app.get("/api/tags")
 async def list_tags():
     conn = _get_db()
-    rows = conn.execute("SELECT * FROM tags ORDER BY name ASC").fetchall()
+    rows = conn.execute("SELECT * FROM tags ORDER BY lower(name) ASC").fetchall()
     conn.close()
     return {"tags": [_row(r) for r in rows]}
 
 @app.post("/api/tags")
 async def create_tag(data: TagCreate):
+    name = data.name.strip()
     conn = _get_db()
+    # Уникальность в PG регистрозависимая — «психолог» и «Психолог» прошли бы как два тега.
+    # Поэтому ищем дубль по lower(trim(name)) ДО вставки и возвращаем существующий.
+    existing = conn.execute(
+        "SELECT * FROM tags WHERE lower(trim(name)) = lower(trim(?)) LIMIT 1", (name,)
+    ).fetchone()
+    if existing:
+        conn.close()
+        return {"tag": dict(existing)}
     try:
-        conn.execute("INSERT INTO tags (name, color) VALUES (?, ?)", (data.name.strip(), data.color))
-        tag_id = conn.lastrowid
+        if USE_PG:
+            # RETURNING id — надёжнее conn.lastrowid (lastval() по общему коннекту гоняется между потоками)
+            row = conn.execute(
+                "INSERT INTO tags (name, color) VALUES (?, ?) RETURNING *", (name, data.color)
+            ).fetchone()
+        else:
+            conn.execute("INSERT INTO tags (name, color) VALUES (?, ?)", (name, data.color))
+            row = conn.execute("SELECT * FROM tags WHERE id = ?", (conn.lastrowid,)).fetchone()
         conn.commit()
-        row = conn.execute("SELECT * FROM tags WHERE id = ?", (tag_id,)).fetchone()
         conn.close()
         return {"tag": dict(row)}
     except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         conn.close()
-        # Tag might already exist — try to fetch it
+        # Гонка: тег создали параллельно — отдаём существующий
         conn2 = _get_db()
-        row = conn2.execute("SELECT * FROM tags WHERE name = ?", (data.name.strip(),)).fetchone()
+        row = conn2.execute(
+            "SELECT * FROM tags WHERE lower(trim(name)) = lower(trim(?)) LIMIT 1", (name,)
+        ).fetchone()
         conn2.close()
         if row:
             return {"tag": dict(row)}
@@ -3715,8 +5130,14 @@ async def patch_tag(tag_id: int, data: TagPatch):
         conn.close()
         return {"ok": True}
     params.append(tag_id)
-    conn.execute("UPDATE tags SET " + ", ".join(updates) + " WHERE id = ?", params)
-    conn.commit()
+    try:
+        conn.execute("UPDATE tags SET " + ", ".join(updates) + " WHERE id = ?", params)
+        conn.commit()
+    except Exception:
+        # Например, переименование в имя уже существующего тега — уникальность сработала
+        conn.rollback()
+        conn.close()
+        raise HTTPException(400, "Тег с таким именем уже существует")
     conn.close()
     return {"ok": True}
 
@@ -3750,6 +5171,137 @@ async def remove_client_tag(client_id: int, tag_id: int):
     conn.commit()
     conn.close()
     return {"ok": True}
+
+
+# ─── API: Лента (activity) ────────────────────────────────────────────────────
+
+def fence_wrap(label: str, text: str) -> str:
+    """Маркеры данных со случайным токеном: внешний текст не может закрыть свой фенс
+    и выдать себя за инструкции (порт prompts.ts:fence из hegai-crm)."""
+    import secrets as _secrets
+    token = _secrets.token_hex(6)
+    return f"<<<DATA {token} {label}>>>\n{text.replace(token, '')}\n<<<END {token}>>>"
+
+
+@app.get("/api/clients/{client_id}/activity")
+async def get_client_activity(client_id: int, limit: int = Query(100), kind: Optional[str] = Query(None)):
+    """Единая лента событий клиента."""
+    conn = _get_db()
+    where = ["client_id = ?"]
+    params = [client_id]
+    if kind:
+        where.append("kind = ?")
+        params.append(kind)
+    rows = conn.execute(
+        f"SELECT * FROM activity WHERE {' AND '.join(where)} ORDER BY created_at DESC, id DESC LIMIT ?",
+        params + [limit],
+    ).fetchall()
+    conn.close()
+    return {"items": [_row(r) for r in rows]}
+
+
+@app.get("/api/clients/{client_id}/dossier")
+async def get_dossier(client_id: int):
+    """Досье: карточка + события + сохранённое ИИ-досье."""
+    conn = _get_db()
+    client = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if not client:
+        conn.close()
+        raise HTTPException(404, "Client not found")
+    srcs = dossier.collect_sources(conn, client_id, limit=60)
+    doss = conn.execute("SELECT * FROM client_dossier WHERE client_id = ?", (client_id,)).fetchone()
+    conn.close()
+    return {
+        "client": _row(client),
+        "sources": srcs,
+        "dossier": _row(doss) if doss else None,
+    }
+
+
+class DossierRefreshRequest(BaseModel):
+    force: bool = False
+
+
+@app.post("/api/clients/{client_id}/dossier/refresh")
+async def refresh_dossier(client_id: int, data: DossierRefreshRequest = None):
+    """Генерирует досье моделью по ленте событий. Факты без цитаты отбрасываются кодом."""
+    import time as _time
+    t0 = _time.time()
+    conn = _get_db()
+    client = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if not client:
+        conn.close()
+        raise HTTPException(404, "Client not found")
+    client_d = _row(client)
+    sources = dossier.collect_sources(conn, client_id, limit=60)
+    if not sources:
+        conn.close()
+        return {"ok": False, "error": "Нет событий для досье — сначала переписка или заметки."}
+
+    # Идемпотентность: версия = число событий. События не менялись и не force — отдаём кэш.
+    version = f"v{len(sources)}"
+    if not (data and data.force):
+        done = conn.execute(
+            "SELECT 1 FROM agent_processed WHERE agent_key='dossier' AND entity_id=? AND version=?",
+            (str(client_id), version),
+        ).fetchone()
+        if done:
+            doss = conn.execute("SELECT * FROM client_dossier WHERE client_id = ?", (client_id,)).fetchone()
+            conn.close()
+            return {"ok": True, "cached": True, "dossier": _row(doss) if doss else None}
+
+    prompt = dossier.build_prompt(sources, client_d)
+    conn.close()
+
+    user = fence_wrap("источники из CRM", prompt)
+
+    dossier_model = llm.model_for("DOSSIER_MODEL")
+    try:
+        body = await llm.chat(
+            [
+                {"role": "system", "content": dossier.DOSSIER_SYSTEM},
+                {"role": "user", "content": user},
+            ],
+            model=dossier_model,
+            max_tokens=1500,
+            temperature=0.2,
+            timeout=180,
+        )
+    except Exception as ex:
+        logger.error("dossier LLM call failed: %s", ex)
+        raise HTTPException(502, "Модель недоступна")
+
+    raw = ""
+    try:
+        raw = body["choices"][0]["message"]["content"] or ""
+    except Exception:
+        logger.error("dossier LLM bad response: %s", str(body)[:500])
+        raise HTTPException(502, "Модель вернула некорректный ответ")
+
+    parsed = dossier.parse_dossier(raw)
+    verified, dropped = dossier.verify(parsed, sources)
+    text = dossier.render_dossier(parsed, verified, dropped)
+
+    conn = _get_db()
+    conn.execute(
+        """INSERT INTO client_dossier (client_id, summary, facts, dropped_claims, sources_count, model, generated_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+           ON CONFLICT (client_id) DO UPDATE SET
+             summary=EXCLUDED.summary, facts=EXCLUDED.facts, dropped_claims=EXCLUDED.dropped_claims,
+             sources_count=EXCLUDED.sources_count, model=EXCLUDED.model, generated_at=EXCLUDED.generated_at""",
+        (client_id, text, json.dumps(verified, ensure_ascii=False), dropped, len(sources), dossier_model),
+    )
+    conn.execute("DELETE FROM agent_processed WHERE agent_key='dossier' AND entity_id=?", (str(client_id),))
+    conn.execute(
+        "INSERT INTO agent_processed (agent_key, entity_id, version) VALUES ('dossier', ?, ?)",
+        (str(client_id), version),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM client_dossier WHERE client_id = ?", (client_id,)).fetchone()
+    conn.close()
+    logger.info("dossier client=%s sources=%s facts=%s dropped=%s took=%.1fs",
+                client_id, len(sources), len(verified), dropped, _time.time() - t0)
+    return {"ok": True, "cached": False, "dossier": _row(row) if row else None}
 
 
 # ─── API: Deals ────────────────────────────────────────────────────────────────
@@ -4013,6 +5565,9 @@ async def create_deal(data: DealCreate | None = None):
     deal_id = conn.lastrowid
     conn.commit()
     conn.close()
+    if data.client_id:
+        add_activity(data.client_id, kind="deal", title="Сделка создана",
+                     body=f"{title} — {data.amount or 0} ₽", author="deal")
     return {"ok": True, "id": deal_id}
 
 
@@ -4397,18 +5952,18 @@ async def _call_mira(prompt: str, context_str: str = "", prev_messages: list = N
         messages.extend(prev_messages)
     messages.append({"role": "user", "content": prompt})
 
-    payload = {
-        "model": MIRA_MODEL,
-        "messages": messages,
-        "max_tokens": 2048,
-    }
-    if tools_enabled:
-        payload["tools"] = MIRA_TOOLS
-        payload["tool_choice"] = "auto"
-
-    async with httpx.AsyncClient(timeout=30) as http:
-        resp = await http.post(LITELLM_URL, json=payload)
-        return resp.json()
+    try:
+        return await llm.chat(
+            messages,
+            model=llm.model_for("MIRA_MODEL"),
+            max_tokens=2048,
+            tools=MIRA_TOOLS if tools_enabled else None,
+            tool_choice="auto" if tools_enabled else None,
+            timeout=60,
+        )
+    except Exception as ex:
+        logger.error("mira LLM call failed: %s", ex)
+        return {"error": str(ex)[:300]}
 
 
 @app.post("/api/mira/chat")
@@ -4508,22 +6063,21 @@ def _save_mira_messages(session_id: int, messages: list) -> None:
 async def _auto_rename_session(session_id: int, first_prompt: str) -> None:
     """Генерирует название сессии через AI."""
     try:
-        payload = {
-            "model": MIRA_MODEL,
-            "messages": [
+        body = await llm.chat(
+            [
                 {"role": "system", "content": "Сгенерируй короткое название (2-4 слова) для этого диалога. Только название, без кавычек."},
                 {"role": "user", "content": f"Первое сообщение: {first_prompt[:200]}"},
             ],
-            "max_tokens": 30,
-        }
-        async with httpx.AsyncClient(timeout=15) as http:
-            resp = await http.post(LITELLM_URL, json=payload)
-            title = resp.json().get("choices", [{}])[0].get("message", {}).get("content", "").strip().strip('"\'')
-            if title and len(title) < 100:
-                c = _get_db()
-                c.execute("UPDATE mira_sessions SET title = ? WHERE id = ?", (title, session_id))
-                c.commit()
-                c.close()
+            model=llm.model_for("MIRA_MODEL"),
+            max_tokens=30,
+            timeout=30,
+        )
+        title = llm.message_text(body).strip().strip('"\'')
+        if title and len(title) < 100:
+            c = _get_db()
+            c.execute("UPDATE mira_sessions SET title = ? WHERE id = ?", (title, session_id))
+            c.commit()
+            c.close()
     except Exception:
         pass
 

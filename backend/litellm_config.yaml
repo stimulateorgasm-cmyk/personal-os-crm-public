@@ -1,0 +1,71 @@
+# LiteLLM на сервере anton — прокси для Claude Code (агент Hegai Code) через a6api.
+#
+# Ключ НЕ в этом файле: api_key читается из переменной окружения A6_API_KEY,
+# которую контейнер получает из /root/.hermes-agents/mira/.env.
+#
+# Модели отдаются по Anthropic-протоколу (/v1/messages) — это то, что ждёт
+# Claude Code CLI, когда ему задан ANTHROPIC_BASE_URL.
+#
+# Wildcard claude-* — страховка: Claude Code шлёт конкретные id вида
+# claude-sonnet-4-5-20250929, они не перечислены ниже поимённо.
+general_settings: {}
+model_list:
+  - model_name: deepseek-v4-pro
+    litellm_params:
+      model: anthropic/deepseek-v4-pro
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: deepseek-v4-flash
+    litellm_params:
+      model: anthropic/deepseek-v4-flash
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: claude-sonnet-5
+    litellm_params:
+      model: anthropic/claude-sonnet-5
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: claude-opus-5
+    litellm_params:
+      model: anthropic/claude-opus-5
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  # --- MiniMax (Claude Code на MacBook'е шлёт minimax-m3) ---
+  # ВНИМАНИЕ: на a6api нет модели "minimax-m3.1" (только minimax-m3, minimax-m3.1-flash,
+  # minimax-m4, minimax-m2.7, minimax-m2.5, minimax-h3). Такая запись даёт 400 model_not_found.
+  - model_name: minimax-m3
+    litellm_params:
+      model: anthropic/minimax-m3
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: minimax-m3.1-flash
+    litellm_params:
+      model: anthropic/minimax-m3.1-flash
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: minimax-*
+    litellm_params:
+      model: anthropic/minimax-m3
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true
+  - model_name: claude-*
+    litellm_params:
+      model: anthropic/deepseek-v4-pro
+      api_base: https://api.a6api.com
+      api_key: os.environ/A6_API_KEY
+      merge_reasoning_content_in_choices: true
+      drop_params: true

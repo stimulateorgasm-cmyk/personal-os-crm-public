@@ -47,8 +47,3 @@ npm-debug.log*
 *.backup*
 *pre-fix*
 *-premerge
-
-# дампы и бэкапы БД — никогда не коммитить
-backups/
-*.sql
-*.sql.gz

@@ -15,7 +15,7 @@ NOTION_API_KEY = os.environ.get("NOTION_API_KEY", "")
 NOTION_CLIENTS_DB_ID = os.environ.get("NOTION_CLIENTS_DB_ID", "")
 NOTION_DEALS_DB_ID = os.environ.get("NOTION_DEALS_DB_ID", "")
 
-DB_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:PASSWORD@postgres:5432/personal_os")
+DB_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:personal_os_pg@postgres:5432/personal_os")
 
 NOTION_BASE = "https://api.notion.com/v1"
 

@@ -14,7 +14,7 @@ load_dotenv(Path(__file__).parent / ".env")
 
 NOTIFY_BOT_TOKEN = os.environ.get("NOTIFY_BOT_TOKEN", "")
 QUIZ_BOT_TOKEN = os.environ.get("QUIZ_BOT_TOKEN", "")
-PG_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:PASSWORD@localhost:5432/personal_os")
+PG_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:personal_os_pg@localhost:5432/personal_os")
 
 BOT_TOKENS = []
 if NOTIFY_BOT_TOKEN:

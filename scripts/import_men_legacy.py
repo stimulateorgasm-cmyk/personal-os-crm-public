@@ -7,7 +7,7 @@ import os
 import re
 from datetime import datetime
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:PASSWORD@postgres:5432/personal_os")
+DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://personal_os:personal_os_pg@postgres:5432/personal_os")
 from sqlalchemy import create_engine, text
 engine = create_engine(DATABASE_URL)
 conn = engine.connect()

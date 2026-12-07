@@ -25,7 +25,154 @@ import {
   Mic, Pencil, Trash2, CheckCircle2, Circle,
   CalendarClock, CreditCard, CalendarCheck, MessageCircle,
   MessageSquare, StickyNote as StickyNoteIcon,
+  FileSearch, RefreshCw, Merge, Quote,
 } from "lucide-react"
+
+// ─── Досье контакта (порт идеи из hegai-crm) ─────────────────────────────────
+// Показывает сохранённое ИИ-досье (только факты, подтверждённые цитатами)
+// и единый таймлайн событий. Факты без дословной цитаты в источниках
+// отбрасываются бэкендом, поэтому здесь ничего не выдумано.
+
+interface DossierFact {
+  category?: string
+  text: string
+  quote: string
+}
+
+interface DossierData {
+  client: any
+  sources: { id: number; kind: string; date: string; text: string }[]
+  dossier: {
+    summary: string
+    facts: string // JSON-строка массива фактов
+    dropped_claims: number
+    sources_count: number
+    model: string
+    generated_at: string
+  } | null
+}
+
+const KIND_LABELS: Record<string, string> = {
+  note: "Заметка",
+  telegram: "Сообщение",
+  call: "Звонок",
+  meeting: "Встреча",
+  email: "Письмо",
+  stage_change: "Статус",
+  task_done: "Задача",
+  system: "Система",
+}
+
+function DossierTab({ clientId }: { clientId: number | null }) {
+  const queryClient = useQueryClient()
+  const [refreshing, setRefreshing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const { data, isLoading } = useQuery<DossierData>({
+    queryKey: ["dossier", clientId],
+    queryFn: () => authFetch(`${API}/api/clients/${clientId}/dossier`).then((r) => r.json()),
+    enabled: !!clientId,
+  })
+
+  const refresh = useMutation({
+    mutationFn: () =>
+      authFetch(`${API}/api/clients/${clientId}/dossier/refresh`, {        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      }).then(async (r) => {
+        const j = await r.json()
+        if (!r.ok || j.error) throw new Error(j.error || `HTTP ${r.status}`)
+        return j
+      }),
+    onMutate: () => { setRefreshing(true); setError(null) },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["dossier", clientId] }),
+    onError: (e: Error) => setError(e.message),
+    onSettled: () => setRefreshing(false),
+  })
+
+  if (isLoading) {
+    return <div className="flex items-center justify-center py-10 text-zinc-500 text-xs"><Loader2 className="animate-spin mr-2" size={14} />Загрузка…</div>
+  }
+
+  const d = data?.dossier
+  let facts: DossierFact[] = []
+  try { facts = d?.facts ? JSON.parse(d.facts) : [] } catch { /* ignore */ }
+
+  return (
+    <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+      {/* Досье */}
+      <div className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3">
+        <div className="flex items-center justify-between mb-2">
+          <p className="text-[10px] uppercase tracking-widest text-zinc-600 font-medium flex items-center gap-1.5">
+            <FileSearch size={12} /> Досье
+          </p>
+          <button
+            onClick={() => refresh.mutate()}
+            disabled={refreshing}
+            className="flex items-center gap-1 text-[10px] text-emerald-500 hover:text-emerald-400 disabled:opacity-50 min-h-[28px] px-1.5"
+          >
+            <RefreshCw size={11} className={refreshing ? "animate-spin" : ""} />
+            {refreshing ? "Собираю…" : d ? "Обновить" : "Собрать досье"}
+          </button>
+        </div>
+        {error && <p className="text-xs text-red-400 mb-2">{error}</p>}
+        {!d && !refreshing && (
+          <p className="text-xs text-zinc-500 leading-relaxed">
+            ИИ соберёт сводку по переписке и заметкам. Каждый факт будет с дословной цитатой —
+            то, чего клиент не говорил, в досье не попадёт.
+          </p>
+        )}
+        {d && (
+          <div className="space-y-2">
+            <p className="text-xs text-zinc-200 leading-relaxed whitespace-pre-wrap">{d.summary}</p>
+            {facts.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                {facts.map((f, i) => (
+                  <div key={i} className="text-xs border-l-2 border-emerald-700/50 pl-2 py-0.5">
+                    {f.category && <span className="text-emerald-500 font-medium">{f.category}: </span>}
+                    <span className="text-zinc-300">{f.text}</span>
+                    {f.quote && (
+                      <p className="text-[10px] text-zinc-600 italic mt-0.5 flex items-start gap-1">
+                        <Quote size={9} className="mt-0.5 shrink-0" />{f.quote}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-[10px] text-zinc-600 pt-1">
+              {d.generated_at?.slice(0, 16)} · источников: {d.sources_count}
+              {d.dropped_claims > 0 && <> · отброшено неподтверждённых: {d.dropped_claims}</>}
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Таймлайн событий */}
+      <div>
+        <p className="text-[10px] uppercase tracking-widest text-zinc-600 font-medium mb-2">История событий</p>
+        {(data?.sources || []).length === 0 ? (
+          <p className="text-xs text-zinc-600">Событий пока нет.</p>
+        ) : (
+          <div className="space-y-1">
+            {(data?.sources || []).map((s) => (
+              <div key={s.id} className="text-xs py-1.5 border-b border-zinc-900 last:border-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[9px] uppercase text-zinc-600 bg-zinc-900 px-1.5 py-0.5 rounded">
+                    {KIND_LABELS[s.kind] || s.kind}
+                  </span>
+                  <span className="text-[10px] text-zinc-600">{s.date?.slice(0, 16)}</span>
+                </div>
+                <p className="text-zinc-400 mt-1 leading-relaxed break-words line-clamp-3">{s.text.replace(/^\[[^\]]*\]\s*/, "")}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+// ─── конец досье ─────────────────────────────────────────────────────────────
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -181,6 +328,53 @@ function getAssignee(source: string | null | undefined, responsible_person?: str
   if (responsible_person === "personal") return { label: "Антон", color: "bg-blue-500" }
   if (!source) return { label: "Антон", color: "bg-blue-500" }
   return ASSIGNEE_LABELS[source] || { label: "Антон", color: "bg-blue-500" }
+}
+
+// ─── Анкета AI-команды ───────────────────────────────────────────────────────
+const AI_ANSWER_ROWS: { key: string; label: string }[] = [
+  { key: "role", label: "Роль" },
+  { key: "session_price", label: "Цена сессии" },
+  { key: "site", label: "Сайт" },
+  { key: "records_sessions", label: "Записывает" },
+  { key: "does_summaries", label: "Саммари" },
+  { key: "has_assistant", label: "Ассистент" },
+  { key: "ai_experience", label: "Опыт с ИИ" },
+]
+
+function AiCommandBlock({
+  lead, onIssue, pending,
+}: {
+  lead: any | null
+  onIssue: () => void
+  pending: boolean
+}) {
+  if (!lead) return null
+  return (
+    <div className="space-y-2">
+      <p className="text-[10px] uppercase tracking-widest text-zinc-600 font-medium">AI-команда</p>
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-3 space-y-1.5">
+        {AI_ANSWER_ROWS.map(({ key, label }) => (
+          <div key={key} className="flex gap-2 text-xs">
+            <span className="text-zinc-500 shrink-0 w-[92px]">{label}:</span>
+            <span className="text-zinc-200 min-w-0 break-words">
+              {lead[key] || "—"}
+            </span>
+          </div>
+        ))}
+        <div className="flex gap-2 text-xs">
+          <span className="text-zinc-500 shrink-0 w-[92px]">Боль:</span>
+          <span className="text-zinc-200 min-w-0 break-words">{lead.pain_point || "—"}</span>
+        </div>
+      </div>
+      <button
+        onClick={onIssue}
+        disabled={pending}
+        className="w-full rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-medium py-2 transition-colors"
+      >
+        {pending ? "Выдаём..." : "Выдать кодовое слово"}
+      </button>
+    </div>
+  )
 }
 
 interface TimelineItem {
@@ -943,6 +1137,25 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
     refetchInterval: 15_000,
   })
 
+  // Анкета AI-команды (по этому клиенту)
+  const { data: aiLeadsData } = useQuery({
+    queryKey: ["ai-command-leads", clientId],
+    queryFn: () =>
+      authFetch(`${API}/api/ai-command-leads`).then((r) => r.json()),
+    enabled: !!clientId,
+    refetchInterval: 30_000,
+  })
+  const aiLead = useMemo(() => {
+    const leads: any[] = Array.isArray(aiLeadsData?.leads) ? aiLeadsData.leads : []
+    return leads.find((l: any) => l.client_id === clientId) || null
+  }, [aiLeadsData, clientId])
+
+  // Задача «Выдать контент + кодовое слово (AI-команда)»
+  const aiContentTask = useMemo(() => {
+    const tasks: any[] = Array.isArray(tasksData?.tasks) ? tasksData.tasks : []
+    return tasks.find((t: any) => (t.title || "").includes("AI-команда")) || null
+  }, [tasksData])
+
   const patchClient = useMutation({
     mutationFn: (body: Record<string, string>) =>
       authFetch(`${API}/api/clients/${clientId}`, {
@@ -1093,6 +1306,28 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
     content: "Контент",
     feedback: "Обратная связь",
   }
+
+  // «Выдать кодовое слово» — закрываем задачу AI-команды и переводим клиента в «Выдать контент»
+  const issueContent = useMutation({
+    mutationFn: async () => {
+      if (aiContentTask) {
+        await authFetch(`${API}/api/tasks/${aiContentTask.id}`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: "completed" }),
+        })
+      }
+      await authFetch(`${API}/api/clients/${clientId}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "Выдать контент" }),
+      })
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tasks", clientId] })
+      queryClient.invalidateQueries({ queryKey: ["client", clientId] })
+      queryClient.invalidateQueries({ queryKey: ["clients"] })
+      refetchClient()
+    },
+  })
 
   const handleSend = () => {
     touch()
@@ -1250,6 +1485,13 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
                   <Separator className="bg-zinc-800/30" />
                   <TagsWidget clientId={clientId} />
 
+                  {aiLead && (
+                    <>
+                      <Separator className="bg-zinc-800/30" />
+                      <AiCommandBlock lead={aiLead} onIssue={() => issueContent.mutate()} pending={issueContent.isPending} />
+                    </>
+                  )}
+
                   {timelineEvents.length > 0 && (
                     <div>
                       <p className="text-[10px] uppercase tracking-widest text-zinc-600 font-medium mb-2">Events</p>
@@ -1335,6 +1577,13 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
 
                     {/* Tags widget */}
                     <TagsWidget clientId={clientId} />
+
+                    {aiLead && (
+                      <>
+                        <Separator className="bg-zinc-800/30" />
+                        <AiCommandBlock lead={aiLead} onIssue={() => issueContent.mutate()} pending={issueContent.isPending} />
+                      </>
+                    )}
 
                     {/* ── Сделки и LTV ───────────────────────────── */}
                     <Separator className="bg-zinc-800/30" />
@@ -1441,6 +1690,12 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
                         <StickyNote size={13} className="mr-1.5" />
                         Заметки
                       </TabsTrigger>
+                      <TabsTrigger value="dossier"
+                        className="data-[state=active]:border-b-2 data-[state=active]:border-emerald-500 data-[state=active]:text-emerald-300 data-[state=active]:bg-transparent data-[state=active]:shadow-none rounded-none border-b-2 border-transparent text-zinc-500 hover:text-zinc-300 px-3 py-2 text-xs font-medium"
+                      >
+                        <FileSearch size={13} className="mr-1.5" />
+                        Досье
+                      </TabsTrigger>
                       <TabsTrigger value="personal"
                         className="data-[state=active]:border-b-2 data-[state=active]:border-blue-500 data-[state=active]:text-blue-300 data-[state=active]:bg-transparent data-[state=active]:shadow-none rounded-none border-b-2 border-transparent text-zinc-500 hover:text-zinc-300 px-3 py-2 text-xs font-medium"
                       >
@@ -1478,6 +1733,11 @@ export function ClientSheet({ clientId, onClose }: ClientSheetProps) {
                       editingTaskId={editingTaskId}
                       setEditingTaskId={setEditingTaskId}
                     />
+                  </TabsContent>
+
+                  {/* ── Tab: Досье ─────────────────────────────── */}
+                  <TabsContent value="dossier" className="flex-1 flex flex-col min-h-0 mt-0 data-[state=inactive]:hidden">
+                    <DossierTab clientId={clientId} />
                   </TabsContent>
 
                   {/* ── Tab: Чат: Антон ────────────────────────── */}
@@ -1923,9 +2183,19 @@ function TagsWidget({ clientId }: { clientId: number }) {
   })
 
   const existingTags = Array.isArray(allTags) ? allTags : []
-  const filteredExisting = input.trim()
-    ? existingTags.filter((t: any) => t.name.toLowerCase().includes(input.toLowerCase()) && !clientTags.some((ct) => ct.id === t.id))
+  const q = input.trim().toLowerCase()
+  // Уже висящие на клиенте теги показываем «серым» — нельзя добавить второй раз,
+  // но видно, что тег есть (раньше они просто исчезали из подсказок).
+  const filteredExisting = q
+    ? existingTags.filter((t: any) => t.name.toLowerCase().includes(q))
     : existingTags.filter((t: any) => !clientTags.some((ct) => ct.id === t.id))
+
+  // Тег с таким именем уже есть в базе — не предлагать создать дубль.
+  // Раньше: если тег уже висит на клиенте, он исключался из подсказок,
+  // список пустел и появлялась кнопка «+ Создать "пси"» → в БД падали дубли.
+  const nameTaken = existingTags.some(
+    (t: any) => t.name.trim().toLowerCase() === q
+  )
 
   const handleAddExisting = (tagId: number) => {
     addMutation.mutate(tagId)
@@ -1976,7 +2246,7 @@ function TagsWidget({ clientId }: { clientId: number }) {
               placeholder="Поиск тега..."
               className="w-full h-8 bg-zinc-800 border border-zinc-600 rounded px-2 text-xs text-zinc-200 outline-none"
             />
-            {input.trim() && filteredExisting.length === 0 && (
+            {input.trim() && filteredExisting.length === 0 && !nameTaken && (
               <button
                 onClick={() => setShowCreate(true)}
                 className="mt-1 w-full text-left px-2 py-1.5 text-xs text-blue-400 hover:text-blue-300 bg-zinc-800/50 rounded"
@@ -1984,21 +2254,33 @@ function TagsWidget({ clientId }: { clientId: number }) {
                 + Создать "{input.trim()}"
               </button>
             )}
+            {input.trim() && nameTaken && (
+              <p className="mt-1 px-2 py-1.5 text-xs text-zinc-500 bg-zinc-800/50 rounded">
+                Тег «{input.trim()}» уже существует
+              </p>
+            )}
             {filteredExisting.length > 0 && input.trim() && (
               <div className="mt-1 max-h-32 overflow-y-auto bg-zinc-800 border border-zinc-700 rounded">
-                {filteredExisting.slice(0, 8).map((t: any) => (
-                  <button
-                    key={t.id}
-                    onClick={(e) => { e.stopPropagation(); handleAddExisting(t.id) }}
-                    className="w-full text-left px-2 py-1.5 text-xs text-zinc-300 hover:bg-zinc-700 flex items-center gap-2"
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: t.color }}
-                    />
-                    {t.name}
-                  </button>
-                ))}
+                {filteredExisting.slice(0, 8).map((t: any) => {
+                  const already = clientTags.some((ct) => ct.id === t.id)
+                  return (
+                    <button
+                      key={t.id}
+                      disabled={already}
+                      onClick={(e) => { e.stopPropagation(); if (!already) handleAddExisting(t.id) }}
+                      className={`w-full text-left px-2 py-1.5 text-xs flex items-center gap-2 ${
+                        already ? "text-zinc-600 cursor-default" : "text-zinc-300 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: t.color }}
+                      />
+                      {t.name}
+                      {already && <span className="ml-auto text-[10px]">уже есть</span>}
+                    </button>
+                  )
+                })}
               </div>
             )}
           </div>

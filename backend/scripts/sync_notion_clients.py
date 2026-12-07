@@ -24,7 +24,7 @@ if not NOTION_API_KEY or not NOTION_CLIENTS_DB_ID:
         except:
             pass
 
-CRMPG = "postgresql://personal_os:PASSWORD@127.0.0.1:5432/personal_os"
+CRMPG = "postgresql://personal_os:personal_os_pg@127.0.0.1:5432/personal_os"
 
 def notion_post(path, body):
     headers = {

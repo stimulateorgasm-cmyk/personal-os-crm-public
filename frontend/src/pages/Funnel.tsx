@@ -595,14 +595,16 @@ export function Funnel({ onSelect }: FunnelProps) {
 
   const { data: allClients, isLoading } = useQuery({
     queryKey: ["clients", "all"],
-    queryFn: () => authFetch(`${API}/api/clients?limit=3000&archived=false`).then((r) => r.json()),
+    queryFn: () => authFetch(`${API}/api/clients?limit=10000&archived=false`).then((r) => r.json()),
     staleTime: 120_000,
   })
 
   // Tags list for filter
+  // Формат данных = массив. Тот же queryKey у ClientSheet — если формы разойдутся,
+  // React Query отдаст одной из страниц чужую структуру (сломанный autocomplete).
   const { data: tagsList } = useQuery({
     queryKey: ["tags"],
-    queryFn: () => authFetch(`${API}/api/tags`).then((r) => r.json()),
+    queryFn: () => authFetch(`${API}/api/tags`).then((r) => r.json()).then((d) => d.tags || []),
     staleTime: 300_000,
   })
 
@@ -714,41 +716,17 @@ export function Funnel({ onSelect }: FunnelProps) {
     clients.forEach((c) => {
       if (map[c.status]) map[c.status].push(c)
     })
-    // Apply saved order — append unknown clients at the end
+    // Все колонки: по времени последней переписки — свежие сверху.
+    // Кто ни разу не переписывался — внизу, новые карточки выше старых.
+    const dkey = (c: any): string => String(c.actual_last_contact || c.last_contact || "").slice(0, 10)
     STAGES.forEach((s) => {
-      // "Контакт" сортируем по last_contact — последние переписки сверху
-      if (s === "Контакт") {
-        map[s].sort((a, b) => {
-          if (!a.last_contact && !b.last_contact) return 0
-          if (!a.last_contact) return 1
-          if (!b.last_contact) return -1
-          return b.last_contact.localeCompare(a.last_contact)
-        })
-        return
-      }
-      // "Выдать контент" — новые (без last_contact) сверху, потом по убыванию
-      if (s === "Выдать контент") {
-        map[s].sort((a, b) => {
-          if (!a.last_contact && !b.last_contact) return 0
-          if (!a.last_contact) return -1
-          if (!b.last_contact) return 1
-          return b.last_contact.localeCompare(a.last_contact)
-        })
-        return
-      }
-      const savedIds = loadOrder(s)
-      if (savedIds.length > 0) {
-        const sorted: Client[] = []
-        const remaining: Client[] = []
-        const idSet = new Set(savedIds)
-        for (const c of map[s]) {
-          const key = `client-${c.id}`
-          const idx = savedIds.indexOf(key)
-          if (idx >= 0) sorted[idx] = c
-          else remaining.push(c)
-        }
-        map[s] = sorted.filter(Boolean).concat(remaining)
-      }
+      map[s].sort((a: any, b: any) => {
+        const ka = dkey(a), kb = dkey(b)
+        if (!!ka !== !!kb) return ka ? -1 : 1
+        if (ka !== kb) return kb.localeCompare(ka)
+        const ca = String(a.created_at || ""), cb = String(b.created_at || "")
+        return cb.localeCompare(ca)
+      })
     })
     return map
   }, [clients])
@@ -894,7 +872,7 @@ export function Funnel({ onSelect }: FunnelProps) {
               )}
               {(tagFilter || referrerFilter) && (
                 <span className="text-emerald-400 ml-1">
-                  · фильтр: {tagFilter ? tagsList?.tags?.find((t: any) => t.id === tagFilter)?.name : null}{tagFilter && referrerFilter ? ' + ' : null}{referrerFilter ? stats?.referrer_stats?.find((r: any) => r.id === referrerFilter)?.name || '#' + referrerFilter : null}
+                  · фильтр: {tagFilter ? (tagsList || []).find((t: any) => t.id === tagFilter)?.name : null}{tagFilter && referrerFilter ? ' + ' : null}{referrerFilter ? stats?.referrer_stats?.find((r: any) => r.id === referrerFilter)?.name || '#' + referrerFilter : null}
                   <button
                     onClick={() => { setTagFilter(null); setReferrerFilter(null) }}
                     className="ml-1 text-zinc-500 hover:text-zinc-300 text-[10px] align-middle"
@@ -920,7 +898,7 @@ export function Funnel({ onSelect }: FunnelProps) {
               style={{ maxWidth: 140 }}
             >
               <option value="">Все теги</option>
-              {(tagsList?.tags || []).map((t: any) => (
+              {(tagsList || []).map((t: any) => (
                 <option key={t.id} value={t.id}>{t.name}</option>
               ))}
             </select>

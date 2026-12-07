@@ -4,7 +4,7 @@ import { parse } from 'date-fns';
 import { Client as PgClient } from 'pg';
 
 const pg = new PgClient({
-  connectionString: process.env.DATABASE_URL || 'postgresql://personal_os:PASSWORD@postgres:5432/personal_os',
+  connectionString: process.env.DATABASE_URL || 'postgresql://personal_os:personal_os_pg@postgres:5432/personal_os',
 });
 await pg.connect();
 
@@ -768,7 +768,7 @@ async function run() {
 
   // Проверка
   const check = await new PgClient({
-    connectionString: process.env.DATABASE_URL || 'postgresql://personal_os:PASSWORD@postgres:5432/personal_os',
+    connectionString: process.env.DATABASE_URL || 'postgresql://personal_os:personal_os_pg@postgres:5432/personal_os',
   });
   await check.connect();
   const r = await check.query("SELECT COUNT(*) as cnt FROM test_results WHERE test_type = 'mens'");
