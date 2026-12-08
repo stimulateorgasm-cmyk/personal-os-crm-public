@@ -43,10 +43,15 @@ def model_for(env_name: str = "MIRA_MODEL") -> str:
 
 async def chat(messages: list, model: str = None, max_tokens: int = 2048,
                temperature: float = None, tools: list = None,
-               tool_choice: str = None, timeout: int = 120) -> dict:
+               tool_choice: str = None, timeout: int = 120,
+               no_reasoning: bool = False) -> dict:
     """Единый вызов LLM. Возвращает ответ в OpenAI-формате (choices[0].message).
 
     При недоступности прямого пути (таймаут/сеть) — откатывается на LiteLLM.
+
+    no_reasoning=True отключает размышление модели: для структурированных задач
+    (JSON-досье) это важно — иначе модель съедает весь max_tokens на рассуждения
+    и не доходит до ответа (finish_reason='length').
     """
     model = model or model_for()
     payload = {"model": model, "messages": messages, "max_tokens": max_tokens}
@@ -56,6 +61,9 @@ async def chat(messages: list, model: str = None, max_tokens: int = 2048,
         payload["tools"] = tools
         if tool_choice:
             payload["tool_choice"] = tool_choice
+    if no_reasoning:
+        payload["reasoning_effort"] = "none"
+        payload["enable_thinking"] = False
 
     if use_direct():
         try:

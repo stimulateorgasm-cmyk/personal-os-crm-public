@@ -5263,8 +5263,9 @@ async def refresh_dossier(client_id: int, data: DossierRefreshRequest = None):
                 {"role": "user", "content": user},
             ],
             model=dossier_model,
-            max_tokens=1500,
+            max_tokens=4000,
             temperature=0.2,
+            no_reasoning=True,
             timeout=180,
         )
     except Exception as ex:
